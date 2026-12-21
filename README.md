@@ -1,6 +1,6 @@
 # Cryptera 2K26
 
-Phase 1 monorepo for the Cryptera event-registration test system. It includes a Hono API for Cloudflare Workers, a Next.js frontend, and shared Zod contracts.
+Cryptera 2K26 is a local-first event registration system with a Next.js web app, a Hono API for Cloudflare Workers, shared Zod contracts, and a D1 database. The repository includes participant storefront pages and Admin/Superuser APIs. Some browser workflows still have known integration gaps; see [known limitations](docs/KNOWN_LIMITATIONS.md) before relying on them.
 
 ## Project structure
 
@@ -9,17 +9,18 @@ Phase 1 monorepo for the Cryptera event-registration test system. It includes a 
 - `packages/contracts` - Shared request and response schemas
 - `docs/` - Installation, API, database, and operations documentation
 
-## Implemented Phase 1 features
+## Included capabilities
 
 - Staff authentication and role-based permissions
-- Admin and Superuser dashboards
-- Participant test registration with opening/closing controls
+- Admin and Superuser dashboard pages and protected APIs (UI integration needs verification)
+- Participant registration with opening/closing controls
 - Atomic Cryptera ID allocation and duplicate-email protection
 - Event, package, and QR account management
 - QR replacement version history and verification-password settings
 - Participant CSV export with formula-injection protection
 - Append-only application audit records
-- Local D1 migrations and dummy seed data
+- Event/package orders, manual UPI payment submissions, payment review, and participant access/history APIs
+- Local D1 migrations and synthetic seed data
 
 ## Prerequisites
 
@@ -27,7 +28,7 @@ Phase 1 monorepo for the Cryptera event-registration test system. It includes a 
 - npm 10 or later
 - Cloudflare Wrangler included as a workspace dependency
 
-## Quick start
+## Quick start (local development)
 
 ```powershell
 npm install
@@ -39,7 +40,7 @@ npm run dev
 
 The API is available at `http://localhost:8787`; the web application is available at `http://localhost:3000`.
 
-Set `BETTER_AUTH_SECRET` to a unique value of at least 32 characters. See [the environment guide](docs/environment.md).
+Set `BETTER_AUTH_SECRET` in `apps/api/.dev.vars` to a unique value of at least 32 characters. Follow the [beginner-friendly local setup guide](docs/LOCAL_SETUP.md) for prerequisites, environment setup, and troubleshooting.
 
 ## Common commands
 
@@ -57,16 +58,24 @@ npm run db:seed
 
 ## Documentation
 
-- [Installation guide](docs/installation.md)
-- [API endpoint and role documentation](docs/api.md)
+- [Local setup](docs/LOCAL_SETUP.md)
+- [Participant frontend and API contract](docs/PARTICIPANT_FRONTEND.md)
+- [API reference](docs/API.md)
+- [Architecture](docs/ARCHITECTURE.md)
 - [Database schema and relationships](docs/database.md)
-- [Environment, migration, backup, and deployment guide](docs/environment-and-operations.md)
-- [Test execution guide](docs/testing.md)
+- [Security notes](docs/SECURITY.md)
+- [Phase 3 manual tests (24 scenarios)](docs/MANUAL_TESTING_PHASE_3.md)
+- [Deployment preparation](docs/DEPLOYMENT.md)
+- [Backup and restore](docs/BACKUP_AND_RESTORE.md)
+- [Production checklist](docs/PRODUCTION_CHECKLIST.md)
+- [Known limitations](docs/KNOWN_LIMITATIONS.md)
+- [Phase 3 audit](docs/PHASE_3_AUDIT.md)
+- [Automated testing guide](docs/testing.md)
 
 ## Database
 
 The local database is `cryptera-db`. Migrations live in `apps/api/migrations/`; local seed data is in `apps/api/seeds/seed.sql`. The seed is dummy data only and must not contain real participant information.
 
-## Phase 1 boundaries
+## Important boundaries
 
-Not included: real payment submission or verification, automatic email, participant login/dashboard, team registration, a full public homepage, and production-domain deployment.
+Payments are manual UPI submissions and staff verification; there is no payment gateway. Production email delivery is not configured. Do not deploy, run remote migrations, activate paid services, or change DNS without explicit approval. Current browser workflow gaps and unverified behavior are listed in [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md); use the manual test guide and production checklist before any live use.
