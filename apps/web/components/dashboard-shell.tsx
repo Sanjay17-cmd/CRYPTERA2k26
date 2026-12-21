@@ -22,6 +22,7 @@ import {
   SlidersHorizontal,
   LockKeyhole,
   History,
+  BadgeIndianRupee,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -37,6 +38,7 @@ const adminItems = [
   { href: "/admin/events", label: "Events", icon: CalendarDays },
   { href: "/admin/packages", label: "Packages", icon: Package },
   { href: "/admin/qr", label: "QR management", icon: QrCode },
+  { href: "/admin/payments", label: "Payments", icon: BadgeIndianRupee },
   { href: "/admin/activity", label: "Activity", icon: Activity },
   { href: "/admin/profile", label: "Profile", icon: UserRound },
 ];

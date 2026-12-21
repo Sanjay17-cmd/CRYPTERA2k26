@@ -1,13 +1,18 @@
-import { Activity, CalendarDays, CircleCheck, Package, Users } from "lucide-react";
+import { Activity, CalendarDays, CircleCheck, CreditCard, MailCheck, Package, ReceiptText, Users, XCircle } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 const stats = [
   { label: "Total participants", value: "1,248", change: "+84 this week", icon: Users },
-  { label: "Total events", value: "18", change: "14 active", icon: CalendarDays },
-  { label: "Active packages", value: "6", change: "2 featured", icon: Package },
-  { label: "Registration", value: "Open", change: "Closes 8 Feb", icon: CircleCheck },
+  { label: "Confirmed registrations", value: "1,086", change: "87.0% confirmed", icon: CircleCheck },
+  { label: "Pending payment submissions", value: "42", change: "8 older than 24h", icon: CreditCard },
+  { label: "Verified payments", value: "1,102", change: "₹8.42L received", icon: ReceiptText },
+  { label: "Rejected payments", value: "24", change: "9 with mismatch", icon: XCircle },
+  { label: "Total order value", value: "₹9.16L", change: "Before refunds", icon: ReceiptText },
+  { label: "Event registrations", value: "18 events", change: "Hackathon: 286", icon: CalendarDays },
+  { label: "Package registrations", value: "6 packages", change: "Academia: 412", icon: Package },
+  { label: "Email responses remaining", value: "164", change: "Verified but not sent", icon: MailCheck },
 ];
 
 const activity = [
@@ -24,7 +29,7 @@ export default function AdminDashboard() {
         <div><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#9a814f]">Admin dashboard</p><h1 className="mt-1 text-2xl font-bold text-[#101a2f]">Good morning, Arjun</h1></div>
         <Badge className="border-[#d7eadc] bg-[#eff8f1] text-[#2f7d46]">System operational</Badge>
       </div>
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         {stats.map((stat) => {
           const Icon = stat.icon;
           return <Card key={stat.label}><CardContent className="p-5"><div className="flex items-start justify-between"><div><p className="text-xs font-semibold text-[#667085]">{stat.label}</p><p className="mt-2 text-2xl font-bold text-[#101a2f]">{stat.value}</p><p className="mt-1 text-xs text-[#98a2b3]">{stat.change}</p></div><div className="grid h-10 w-10 place-items-center rounded-lg bg-[#f7f4ec] text-[#9a814f]"><Icon size={19} /></div></div></CardContent></Card>;

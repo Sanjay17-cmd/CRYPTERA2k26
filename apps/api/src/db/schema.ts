@@ -500,3 +500,22 @@ export const emailResponseLogs = sqliteTable("email_response_logs", {
   note: text("note"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+export const participantCorrections = sqliteTable("participant_corrections", {
+  id: text("id").primaryKey(),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  actorId: text("actor_id").notNull().references(() => user.id),
+  reason: text("reason").notNull(),
+  changesJson: text("changes_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const superuserPaymentResolutions = sqliteTable("superuser_payment_resolutions", {
+  id: text("id").primaryKey(),
+  paymentSubmissionId: text("payment_submission_id").notNull().references(() => paymentSubmissions.id),
+  actorId: text("actor_id").notNull().references(() => user.id),
+  decision: text("decision").notNull(),
+  amountReceivedPaise: integer("amount_received_paise"),
+  reason: text("reason").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});

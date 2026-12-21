@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { z } from "zod";
+import * as XLSX from "xlsx";
 import {
   participantCreateSchema,
   eventCreateSchema,
@@ -556,7 +557,13 @@ async function publicOrderHandler(c: Context<AppEnv>) {
     changes: { participantId: body.participantId, orderNumber, totalPaise: calculated.totalPaise },
     request: c.req.raw,
   });
-  return ok({ id: orderId, orderNumber, status: "PENDING", ...calculated, priceSnapshot: JSON.parse(priceSnapshot) }, 201);
+  return ok({
+    id: orderId,
+    orderNumber,
+    status: calculated.totalPaise === 0 ? "CONFIRMED" : "PENDING",
+    ...calculated,
+    priceSnapshot: JSON.parse(priceSnapshot),
+  }, 201);
 }
 
 app.post("/api/public/orders/preview", async (c) => publicOrderHandlerPreview(c));
@@ -715,6 +722,54 @@ async function paymentSubmissionHandler(c: Context<AppEnv>) {
 app.post("/api/public/payment-submissions", paymentSubmissionHandler);
 app.post("/api/public/payments", paymentSubmissionHandler);
 
+app.post("/api/public/orders/:id/free-confirm", async (c) => {
+  const body = await readJson(c.req.raw, z.object({ participantId: z.string().uuid().optional() }));
+  if (!body) return fail("Invalid free confirmation payload", 422, "VALIDATION_ERROR");
+  const order = await c.env.DB.prepare(
+    "SELECT id, participant_id, total_paise, status FROM orders WHERE id = ? LIMIT 1",
+  ).bind(c.req.param("id")).first<{ id: string; participant_id: string; total_paise: number; status: string }>();
+  if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  if (body.participantId && body.participantId !== order.participant_id) {
+    return fail("Participant does not own this order", 403, "FORBIDDEN");
+  }
+  if (order.total_paise !== 0) return fail("This order requires payment", 409, "PAYMENT_REQUIRED");
+  if (order.status === "CONFIRMED") return ok({ confirmed: true, idempotent: true, orderId: order.id });
+
+  const now = Date.now();
+  const entitlements = await c.env.DB.prepare(
+    "SELECT id, event_id FROM order_item_entitlements WHERE order_id = ?",
+  ).bind(order.id).all<{ id: string; event_id: string }>();
+  const statements: Array<D1PreparedStatement> = [
+    c.env.DB.prepare("UPDATE orders SET status = 'CONFIRMED', updated_at = ? WHERE id = ?").bind(now, order.id),
+    c.env.DB.prepare(
+      "UPDATE order_item_entitlements SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE order_id = ?",
+    ).bind(now, now, order.id),
+    c.env.DB.prepare(
+      "UPDATE capacity_reservations SET status = 'CONFIRMED', updated_at = ? WHERE order_id = ?",
+    ).bind(now, order.id),
+  ];
+  for (const entitlement of entitlements.results) {
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO registrations
+       (id, participant_id, order_id, event_id, status, entitlement_id, confirmed_at,
+        registration_snapshot_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'CONFIRMED', ?, ?, '{}', ?, ?)
+       ON CONFLICT(participant_id, event_id) DO UPDATE SET status = 'CONFIRMED',
+       confirmed_at = COALESCE(confirmed_at, excluded.confirmed_at),
+       updated_at = excluded.updated_at`,
+    ).bind(uuid(), order.participant_id, order.id, entitlement.event_id, entitlement.id, now, now, now));
+  }
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB, {
+    action: "FREE_ORDER_CONFIRMED",
+    entityType: "order",
+    entityId: order.id,
+    changes: { participantId: order.participant_id },
+    request: c.req.raw,
+  });
+  return ok({ confirmed: true, orderId: order.id, registrationActivated: true });
+});
+
 async function participantRegistrationHandler(c: Context<AppEnv>) {
   const body = await readJson(c.req.raw, participantCreateSchema);
   if (!body) return fail("Invalid registration payload", 422, "VALIDATION_ERROR");
@@ -807,6 +862,14 @@ app.get("/api/admin/payments", async (c) => {
   const authorized = await staffMiddleware(c, "payments.view", "ADMIN");
   if (authorized instanceof Response) return authorized;
   const status = c.req.query("status");
+  const reviewStatus = c.req.query("reviewStatus") ?? c.req.query("review_status");
+  const duplicate = c.req.query("duplicate");
+  const mismatch = c.req.query("mismatch");
+  const reviewer = c.req.query("reviewer")?.trim();
+  const college = c.req.query("college")?.trim();
+  const date = c.req.query("date")?.trim();
+  const eventId = c.req.query("event")?.trim();
+  const packageId = c.req.query("package")?.trim();
   const search = c.req.query("search")?.trim();
   const limit = Math.min(Number(c.req.query("limit") ?? 50), 100);
   const offset = Math.max(Number(c.req.query("offset") ?? 0), 0);
@@ -824,6 +887,33 @@ app.get("/api/admin/payments", async (c) => {
   if (status) {
     sql += " AND ps.status = ?";
     values.push(status);
+  }
+  if (reviewStatus) { sql += " AND ps.review_status = ?"; values.push(reviewStatus); }
+  if (duplicate === "true") { sql += " AND ps.duplicate_reference = 1"; }
+  if (mismatch === "true") { sql += " AND ps.review_status = 'AMOUNT_MISMATCH'"; }
+  if (college) { sql += " AND p.institution_name = ?"; values.push(college); }
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const start = Date.parse(`${date}T00:00:00Z`);
+    sql += " AND ps.submitted_at >= ? AND ps.submitted_at < ?";
+    values.push(start, start + 24 * 60 * 60 * 1000);
+  }
+  if (reviewer) {
+    sql += ` AND EXISTS (
+      SELECT 1 FROM payment_reviews pr
+      WHERE pr.payment_submission_id = ps.id
+      AND (pr.reviewer_id = ? OR pr.reviewer_id IN (SELECT id FROM user WHERE email = ?)))`;
+    values.push(reviewer, reviewer);
+  }
+  if (eventId) {
+    sql += " AND EXISTS (SELECT 1 FROM order_item_entitlements oe WHERE oe.order_id = ps.order_id AND oe.event_id = ?)";
+    values.push(eventId);
+  }
+  if (packageId) {
+    sql += ` AND EXISTS (
+      SELECT 1 FROM order_items oi
+      JOIN package_versions pv ON pv.id = oi.package_version_id
+      WHERE oi.order_id = ps.order_id AND pv.package_id = ?)`;
+    values.push(packageId);
   }
   if (search) {
     sql += " AND (ps.transaction_reference_normalized LIKE ? OR p.cryptera_id LIKE ? OR p.normalized_email LIKE ?)";
@@ -850,19 +940,29 @@ app.post("/api/admin/payments/:id/claim", async (c) => {
   if (existing && existing.status === "ACTIVE" && existing.expires_at > now && existing.claimed_by !== authorized.userId) {
     return fail("This payment is currently being reviewed by another admin", 409, "CLAIM_CONFLICT");
   }
-  await c.env.DB.batch([
-    c.env.DB.prepare(
-      `INSERT INTO payment_review_claims
-       (id, payment_submission_id, claimed_by, claimed_at, expires_at, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
-       ON CONFLICT(payment_submission_id) DO UPDATE SET claimed_by = excluded.claimed_by,
-       claimed_at = excluded.claimed_at, expires_at = excluded.expires_at, status = 'ACTIVE',
-       released_at = NULL, updated_at = excluded.updated_at`,
-    ).bind(uuid(), id, authorized.userId, now, now + 15 * 60 * 1000, now, now),
-    c.env.DB.prepare(
-      "UPDATE payment_submissions SET review_status = 'CLAIMED', updated_at = ? WHERE id = ?",
-    ).bind(now, id),
-  ]);
+  const claimId = uuid();
+  const expiresAt = now + 15 * 60 * 1000;
+  const claimResult = await c.env.DB.prepare(
+    `INSERT INTO payment_review_claims
+     (id, payment_submission_id, claimed_by, claimed_at, expires_at, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+     ON CONFLICT(payment_submission_id) DO UPDATE SET
+       claimed_by = excluded.claimed_by,
+       claimed_at = excluded.claimed_at,
+       expires_at = excluded.expires_at,
+       status = 'ACTIVE',
+       released_at = NULL,
+       updated_at = excluded.updated_at
+     WHERE payment_review_claims.claimed_by = excluded.claimed_by
+        OR payment_review_claims.status != 'ACTIVE'
+        OR payment_review_claims.expires_at <= ?`,
+  ).bind(claimId, id, authorized.userId, now, expiresAt, now, now, now).run();
+  if (Number(claimResult.meta?.changes ?? 0) === 0) {
+    return fail("This payment is currently being reviewed by another admin", 409, "CLAIM_CONFLICT");
+  }
+  await c.env.DB.prepare(
+    "UPDATE payment_submissions SET review_status = 'CLAIMED', updated_at = ? WHERE id = ?",
+  ).bind(now, id).run();
   await writeAudit(c.env.DB, {
     actorId: authorized.userId,
     action: "PAYMENT_REVIEW_CLAIMED",
@@ -1031,7 +1131,7 @@ app.post("/api/admin/payments/:id/verify", async (c) => {
            (SELECT COUNT(*) FROM registrations WHERE event_id = ? AND status = 'CONFIRMED') +
            (SELECT COUNT(*) FROM capacity_reservations WHERE event_id = ? AND status = 'RESERVED' AND expires_at > ?) AS count`,
       ).bind(entitlement.event_id, entitlement.event_id, now).first<{ count: number }>();
-      if (Number(used?.count ?? 0) > event.capacity_limit) {
+      if (Number(used?.count ?? 0) >= event.capacity_limit) {
         await c.env.DB.prepare(
           "UPDATE payment_submissions SET review_status = 'UNDER_REVIEW', status = 'UNDER_REVIEW', updated_at = ? WHERE id = ?",
         ).bind(now, id).run();
@@ -1087,19 +1187,140 @@ app.post("/api/admin/payments/:id/verify", async (c) => {
   return ok({ verified: true, orderId: submission.order_id, registrationActivated: true });
 });
 
+app.post("/api/su/payments/:id/resolve", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.verify", "SUPERUSER");
+  if (authorized instanceof Response) return authorized;
+  const body = await readJson(c.req.raw, z.object({
+    verificationPassword: z.string().min(12).max(200),
+    decision: z.enum(["VERIFIED", "REJECTED"]),
+    amountReceivedPaise: z.number().int().nonnegative().optional(),
+    reason: z.string().trim().min(10).max(2000),
+  }));
+  if (!body) return fail("A verification password and mandatory resolution reason are required", 422, "VALIDATION_ERROR");
+  const id = c.req.param("id");
+  const submission = await c.env.DB.prepare(
+    `SELECT ps.id, ps.order_id, ps.participant_id, ps.status, ps.amount_expected_paise
+     FROM payment_submissions ps WHERE ps.id = ? LIMIT 1`,
+  ).bind(id).first<{ id: string; order_id: string; participant_id: string; status: string; amount_expected_paise: number }>();
+  if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  if (submission.status === "VERIFIED" && body.decision === "VERIFIED") {
+    return ok({ verified: true, idempotent: true });
+  }
+
+  const security = await c.env.DB.prepare(
+    "SELECT password_hash, max_incorrect_attempts, lockout_seconds FROM payment_verification_security_settings WHERE id = 'payment-verification-main' LIMIT 1",
+  ).first<{ password_hash: string; max_incorrect_attempts: number; lockout_seconds: number }>();
+  if (!security) return fail("Payment verification password is not configured", 503, "PASSWORD_NOT_CONFIGURED");
+  const now = Date.now();
+  const failedAttempts = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM payment_verification_attempts WHERE staff_id = ? AND success = 0 AND attempted_at > ?",
+  ).bind(authorized.userId, now - security.lockout_seconds * 1000).first<{ count: number }>();
+  if (Number(failedAttempts?.count ?? 0) >= security.max_incorrect_attempts) {
+    return fail("Too many incorrect verification attempts; try again later", 429, "VERIFICATION_LOCKED");
+  }
+  const passwordMatches = await pbkdf2Verify(body.verificationPassword, security.password_hash);
+  await c.env.DB.prepare(
+    "INSERT INTO payment_verification_attempts (id, staff_id, payment_submission_id, success, attempted_at) VALUES (?, ?, ?, ?, ?)",
+  ).bind(uuid(), authorized.userId, id, passwordMatches ? 1 : 0, now).run();
+  if (!passwordMatches) return fail("Verification password is incorrect", 401, "INVALID_VERIFICATION_PASSWORD");
+
+  if (body.decision === "REJECTED") {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO payment_reviews
+         (id, payment_submission_id, reviewer_id, decision, note, amount_received_paise,
+          verification_result, verification_password_verified, exception_reason, reviewed_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'REJECTED', ?, ?, 'REJECTED', 1, ?, ?, ?, ?)`,
+      ).bind(uuid(), id, authorized.userId, body.reason, body.amountReceivedPaise ?? null, body.reason, now, now, now),
+      c.env.DB.prepare("UPDATE payment_submissions SET status = 'REJECTED', review_status = 'REJECTED', updated_at = ? WHERE id = ?").bind(now, id),
+      c.env.DB.prepare("UPDATE orders SET status = 'REJECTED', updated_at = ? WHERE id = ?").bind(now, submission.order_id),
+    ]);
+  } else {
+    if (body.amountReceivedPaise === undefined) {
+      return fail("Amount actually received is required for Superuser verification", 422, "VALIDATION_ERROR");
+    }
+    const entitlements = await c.env.DB.prepare(
+      "SELECT id, event_id FROM order_item_entitlements WHERE order_id = ?",
+    ).bind(submission.order_id).all<{ id: string; event_id: string }>();
+    const statements: Array<D1PreparedStatement> = [
+      c.env.DB.prepare(
+        `INSERT INTO payment_reviews
+         (id, payment_submission_id, reviewer_id, decision, note, amount_received_paise,
+          verification_result, verification_password_verified, exception_reason, reviewed_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'VERIFIED', ?, ?, 'VERIFIED', 1, ?, ?, ?, ?)`,
+      ).bind(uuid(), id, authorized.userId, body.reason, body.amountReceivedPaise, body.reason, now, now, now),
+      c.env.DB.prepare("UPDATE payment_submissions SET status = 'VERIFIED', review_status = 'VERIFIED', updated_at = ? WHERE id = ?").bind(now, id),
+      c.env.DB.prepare("UPDATE orders SET status = 'CONFIRMED', updated_at = ? WHERE id = ?").bind(now, submission.order_id),
+      c.env.DB.prepare(
+        "UPDATE order_item_entitlements SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE order_id = ?",
+      ).bind(now, now, submission.order_id),
+      c.env.DB.prepare(
+        "UPDATE capacity_reservations SET status = 'CONFIRMED', updated_at = ? WHERE order_id = ? AND status = 'RESERVED'",
+      ).bind(now, submission.order_id),
+    ];
+    for (const entitlement of entitlements.results) {
+      statements.push(c.env.DB.prepare(
+        `INSERT INTO registrations
+         (id, participant_id, order_id, event_id, status, entitlement_id, confirmed_at,
+          registration_snapshot_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'CONFIRMED', ?, ?, '{}', ?, ?)
+         ON CONFLICT(participant_id, event_id) DO UPDATE SET status = 'CONFIRMED',
+         confirmed_at = COALESCE(confirmed_at, excluded.confirmed_at),
+         updated_at = excluded.updated_at`,
+      ).bind(uuid(), submission.participant_id, submission.order_id, entitlement.event_id, entitlement.id, now, now, now));
+    }
+    await c.env.DB.batch(statements);
+  }
+  await c.env.DB.prepare(
+    `INSERT INTO superuser_payment_resolutions
+     (id, payment_submission_id, actor_id, decision, amount_received_paise, reason, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(uuid(), id, authorized.userId, body.decision, body.amountReceivedPaise ?? null, body.reason, now).run();
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "SUPERUSER_PAYMENT_RESOLVED",
+    entityType: "payment_submission",
+    entityId: id,
+    changes: { decision: body.decision, amountReceivedPaise: body.amountReceivedPaise, reason: body.reason },
+    request: c.req.raw,
+  });
+  return ok({ resolved: true, decision: body.decision, orderId: submission.order_id });
+});
+
 app.get("/api/admin/email-responses", async (c) => {
   const authorized = await staffMiddleware(c, "email.responses.view", "ADMIN");
   if (authorized instanceof Response) return authorized;
   const status = c.req.query("status");
-  let sql = `SELECT p.id, p.cryptera_id, p.full_name, p.normalized_email,
+  const limit = Math.min(Number(c.req.query("limit") ?? 50), 100);
+  const offset = Math.max(Number(c.req.query("offset") ?? 0), 0);
+  const eventId = c.req.query("event")?.trim();
+  const packageId = c.req.query("package")?.trim();
+  let sql = `SELECT DISTINCT p.id, p.cryptera_id, p.full_name, p.normalized_email,
                     COALESCE(er.status, 'NOT_SENT') AS response_status,
                     er.sent_at, er.sent_by, er.last_export_at
              FROM participants p
              LEFT JOIN email_response_states er ON er.participant_id = p.id
-             WHERE 1 = 1`;
+             WHERE EXISTS (
+               SELECT 1 FROM payment_submissions ps
+               JOIN orders o ON o.id = ps.order_id
+               WHERE ps.participant_id = p.id AND ps.status = 'VERIFIED'
+             )`;
   const values: unknown[] = [];
   if (status) { sql += " AND COALESCE(er.status, 'NOT_SENT') = ?"; values.push(status); }
-  sql += " ORDER BY p.created_at DESC LIMIT 100";
+  if (eventId) {
+    sql += " AND EXISTS (SELECT 1 FROM registrations r WHERE r.participant_id = p.id AND r.event_id = ?)";
+    values.push(eventId);
+  }
+  if (packageId) {
+    sql += ` AND EXISTS (
+      SELECT 1 FROM order_items oi
+      JOIN package_versions pv ON pv.id = oi.package_version_id
+      JOIN orders o ON o.id = oi.order_id
+      WHERE o.participant_id = p.id AND pv.package_id = ?)`;
+    values.push(packageId);
+  }
+  sql += " ORDER BY p.created_at DESC LIMIT ? OFFSET ?";
+  values.push(limit, offset);
   const result = await c.env.DB.prepare(sql).bind(...values).all();
   return ok({ participants: result.results });
 });
@@ -1108,21 +1329,53 @@ app.get("/api/admin/email-responses/export", async (c) => {
   const authorized = await staffMiddleware(c, "email.responses.manage", "ADMIN");
   if (authorized instanceof Response) return authorized;
   const status = c.req.query("status") ?? "NOT_SENT";
-  const result = await c.env.DB.prepare(
-    `SELECT p.cryptera_id, p.full_name, p.normalized_email
+  const limit = Math.min(Number(c.req.query("limit") ?? 1000), 10000);
+  const eventId = c.req.query("event")?.trim();
+  const packageId = c.req.query("package")?.trim();
+  const allowedFields: Record<string, string> = {
+    crypteraId: "cryptera_id",
+    fullName: "full_name",
+    email: "normalized_email",
+  };
+  const fields = (c.req.query("fields") ?? "crypteraId,fullName,email")
+    .split(",")
+    .map((field) => field.trim())
+    .filter((field) => allowedFields[field]);
+  const selectedFields = fields.length ? fields : ["crypteraId", "fullName", "email"];
+  let sql = `SELECT DISTINCT ${selectedFields.map((field) => `p.${allowedFields[field]}`).join(",")}
      FROM participants p
      LEFT JOIN email_response_states er ON er.participant_id = p.id
-     WHERE COALESCE(er.status, 'NOT_SENT') = ?
-     ORDER BY p.created_at DESC LIMIT 1000`,
-  ).bind(status).all();
+     WHERE EXISTS (
+       SELECT 1 FROM payment_submissions ps
+       WHERE ps.participant_id = p.id AND ps.status = 'VERIFIED'
+     )
+     AND COALESCE(er.status, 'NOT_SENT') = ?`;
+  const values: unknown[] = [status];
+  if (eventId) {
+    sql += " AND EXISTS (SELECT 1 FROM registrations r WHERE r.participant_id = p.id AND r.event_id = ?)";
+    values.push(eventId);
+  }
+  if (packageId) {
+    sql += ` AND EXISTS (
+      SELECT 1 FROM order_items oi
+      JOIN package_versions pv ON pv.id = oi.package_version_id
+      JOIN orders o ON o.id = oi.order_id
+      WHERE o.participant_id = p.id AND pv.package_id = ?)`;
+    values.push(packageId);
+  }
+  sql += " ORDER BY p.created_at DESC LIMIT ?";
+  values.push(limit);
+  const result = await c.env.DB.prepare(
+    sql,
+  ).bind(...values).all();
   const rows = result.results as Array<Record<string, unknown>>;
   const csv = [
-    '"crypteraId","fullName","email"',
-    ...rows.map((row) => [
-      neutralizeCsvFormula(row.cryptera_id),
-      neutralizeCsvFormula(row.full_name),
-      neutralizeCsvFormula(row.normalized_email),
-    ].join(",")),
+    selectedFields.map((field) => `"${field}"`).join(","),
+    ...rows.map((row) =>
+      selectedFields
+        .map((field) => neutralizeCsvFormula(row[allowedFields[field]]))
+        .join(","),
+    ),
   ].join("\n");
   await c.env.DB.prepare(
     `INSERT INTO export_logs
@@ -1142,11 +1395,23 @@ app.post("/api/admin/email-responses/mark-sent", async (c) => {
   if (authorized instanceof Response) return authorized;
   const body = await readJson(c.req.raw, z.object({
     participantIds: z.array(z.string().uuid()).min(1).max(100),
+    batchId: z.string().uuid().optional(),
+    note: z.string().trim().max(2000).optional(),
   }));
   if (!body) return fail("Invalid participant selection", 422, "VALIDATION_ERROR");
   const now = Date.now();
   const statements: Array<D1PreparedStatement> = [];
+  let markedCount = 0;
   for (const participantId of [...new Set(body.participantIds)]) {
+    const participant = await c.env.DB.prepare(
+      "SELECT id FROM participants WHERE id = ? LIMIT 1",
+    ).bind(participantId).first<{ id: string }>();
+    if (!participant) continue;
+    markedCount++;
+    const current = await c.env.DB.prepare(
+      "SELECT status FROM email_response_states WHERE participant_id = ? LIMIT 1",
+    ).bind(participantId).first<{ status: string }>();
+    const previousStatus = current?.status ?? "NOT_SENT";
     statements.push(c.env.DB.prepare(
       `INSERT INTO email_response_states
        (id, participant_id, status, sent_at, sent_by, created_at, updated_at)
@@ -1157,8 +1422,15 @@ app.post("/api/admin/email-responses/mark-sent", async (c) => {
     statements.push(c.env.DB.prepare(
       `INSERT INTO email_response_logs
        (id, participant_id, batch_id, action, previous_status, next_status, actor_id, note, created_at)
-       VALUES (?, ?, NULL, 'MARK_SENT', 'NOT_SENT', 'SENT', ?, NULL, ?)`,
-    ).bind(uuid(), participantId, authorized.userId, now));
+       VALUES (?, ?, ?, 'MARK_SENT', ?, 'SENT', ?, ?, ?)`,
+    ).bind(uuid(), participantId, body.batchId ?? null, previousStatus, authorized.userId, body.note ?? null, now));
+    if (body.batchId) {
+      statements.push(c.env.DB.prepare(
+        `UPDATE response_batch_items
+         SET marked_sent_at = ?, marked_sent_by = ?, updated_at = ?
+         WHERE batch_id = ? AND participant_id = ?`,
+      ).bind(now, authorized.userId, now, body.batchId, participantId));
+    }
   }
   await c.env.DB.batch(statements);
   await writeAudit(c.env.DB, {
@@ -1168,17 +1440,188 @@ app.post("/api/admin/email-responses/mark-sent", async (c) => {
     changes: { participantIds: body.participantIds },
     request: c.req.raw,
   });
-  return ok({ markedSentCount: body.participantIds.length });
+  return ok({ markedSentCount: markedCount });
 });
+
+async function adminReportExportHandler(c: Context<AppEnv>) {
+  const authorized = await staffMiddleware(c, "participants.export", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const report = c.req.query("report")?.trim() ?? c.req.query("type")?.trim() ?? "participants";
+  const format = c.req.query("format")?.trim().toLowerCase() ?? "csv";
+  if (format !== "csv" && format !== "xlsx") {
+    return fail("Output format must be csv or xlsx", 422, "VALIDATION_ERROR");
+  }
+  const allowedFields: Record<string, string> = {
+    crypteraId: "p.cryptera_id",
+    fullName: "p.full_name",
+    email: "p.normalized_email",
+    mobileNumber: "p.mobile_number",
+    college: "p.institution_name",
+    city: "p.institution_city",
+    state: "p.institution_state",
+    degree: "p.degree_name",
+    department: "p.department",
+    year: "p.study_year",
+    graduationYear: "p.graduation_year",
+    registrationDate: "p.created_at",
+  };
+  const fields = (c.req.query("fields") ?? "crypteraId,fullName,email,mobileNumber,college,degree,department,year")
+    .split(",")
+    .map((field) => field.trim())
+    .filter((field) => allowedFields[field]);
+  const selectedFields = fields.length ? fields : ["crypteraId", "fullName", "email"];
+  let sql = `SELECT DISTINCT ${selectedFields.map((field) => `${allowedFields[field]} AS ${field}`).join(",")}
+             FROM participants p`;
+  let orderBy = " ORDER BY p.created_at DESC";
+  const values: unknown[] = [];
+  if (report === "event" || report === "event-wise-participants") {
+    sql += " JOIN registrations r ON r.participant_id = p.id";
+    const eventId = c.req.query("eventId")?.trim();
+    if (eventId) { sql += " WHERE r.event_id = ?"; values.push(eventId); }
+  }
+  if (report === "package" || report === "package-wise-participants") {
+    sql += ` JOIN order_items oi ON oi.package_id IS NOT NULL
+             JOIN package_versions pv ON pv.id = oi.package_version_id
+             JOIN orders o ON o.id = oi.order_id AND o.participant_id = p.id`;
+    const packageId = c.req.query("packageId")?.trim();
+    if (packageId) { sql += " AND pv.package_id = ?"; values.push(packageId); }
+  }
+  if (report === "payment-verified") {
+    sql += " WHERE EXISTS (SELECT 1 FROM payment_submissions ps WHERE ps.participant_id = p.id AND ps.status = 'VERIFIED')";
+  } else if (report === "pending-payments") {
+    sql = `SELECT DISTINCT ps.id AS crypteraId, p.full_name AS fullName, p.normalized_email AS email,
+                  ps.amount_expected_paise AS amountExpected, ps.amount_reported_paise AS amountReported,
+                  ps.transaction_reference_normalized AS transactionReference
+           FROM payment_submissions ps JOIN participants p ON p.id = ps.participant_id
+           WHERE ps.status = 'PENDING'`;
+    orderBy = " ORDER BY ps.submitted_at DESC";
+  } else if (report === "rejected-payments") {
+    sql = `SELECT DISTINCT ps.id AS crypteraId, p.full_name AS fullName, p.normalized_email AS email,
+                  ps.amount_expected_paise AS amountExpected, ps.amount_reported_paise AS amountReported,
+                  ps.transaction_reference_normalized AS transactionReference
+           FROM payment_submissions ps JOIN participants p ON p.id = ps.participant_id
+           WHERE ps.status = 'REJECTED'`;
+    orderBy = " ORDER BY ps.submitted_at DESC";
+  } else if (report === "email-pending") {
+    sql += " LEFT JOIN email_response_states er ON er.participant_id = p.id WHERE COALESCE(er.status, 'NOT_SENT') = 'NOT_SENT'";
+  } else if (report === "email-sent") {
+    sql += " JOIN email_response_states er ON er.participant_id = p.id WHERE er.status = 'SENT'";
+  } else if (report === "college-wise" || report === "department-wise" || report === "degree-wise" || report === "year-wise") {
+    const filters: Record<string, [string, string]> = {
+      "college-wise": ["college", "p.institution_name"],
+      "department-wise": ["department", "p.department"],
+      "degree-wise": ["degree", "p.degree_name"],
+      "year-wise": ["year", "p.study_year"],
+    };
+    const [, column] = filters[report];
+    const value = c.req.query(report === "year-wise" ? "year" : report.split("-")[0])?.trim();
+    if (value) { sql += ` WHERE ${column} = ?`; values.push(value); }
+  }
+  sql += orderBy;
+  const result = await c.env.DB.prepare(sql).bind(...values).all();
+  const rows = result.results as Array<Record<string, unknown>>;
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO export_logs
+     (id, requested_by, export_type, filters_json, row_count, object_key, created_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+  ).bind(uuid(), authorized.userId, `REPORT_${format.toUpperCase()}`, JSON.stringify({ report, fields: selectedFields }), rows.length, now).run();
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "REPORT_EXPORTED",
+    entityType: "report",
+    changes: { report, format, rowCount: rows.length, fields: selectedFields },
+    request: c.req.raw,
+  });
+
+  if (format === "xlsx") {
+    const worksheet = XLSX.utils.json_to_sheet(rows.map((row) => Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [key, value === null || value === undefined ? "" : String(value).replace(/^[=+\-@\t\r]/, "'$&")]),
+    )));
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Report");
+    const bytes = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
+    return new Response(bytes, {
+      headers: {
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="cryptera-${report}.xlsx"`,
+      },
+    });
+  }
+  const header = selectedFields.map((field) => `"${field}"`).join(",");
+  const csvRows = rows.map((row) =>
+    selectedFields
+      .map((field) => neutralizeCsvFormula(row[field]))
+      .join(","),
+  );
+  return new Response([header, ...csvRows].join("\n"), {
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="cryptera-${report}.csv"`,
+    },
+  });
+}
+
+app.get("/api/admin/reports/export", adminReportExportHandler);
+app.get("/api/admin/exports", adminReportExportHandler);
 
 app.get("/api/admin/dashboard", async (c) => {
   const authorized = await staffMiddleware(c, "admin.dashboard", "ADMIN");
   if (authorized instanceof Response) return authorized;
-  const participantCount = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM participants").first<{ count: number }>();
-  const openEvents = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM events WHERE archived = 0 AND registration_status = 'OPEN'").first<{ count: number }>();
-  const recentExports = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM export_logs").first<{ count: number }>();
+  const [
+    participantCount,
+    confirmedRegistrations,
+    pendingPayments,
+    verifiedPayments,
+    rejectedPayments,
+    orderValue,
+    emailRemaining,
+    openEvents,
+    recentExports,
+  ] = await Promise.all([
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM participants").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM registrations WHERE status = 'CONFIRMED'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM payment_submissions WHERE status = 'PENDING' OR status = 'NOT_SUBMITTED'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM payment_submissions WHERE status = 'VERIFIED'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM payment_submissions WHERE status = 'REJECTED'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(total_paise), 0) AS value FROM orders WHERE status = 'CONFIRMED'").first<{ value: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM participants p LEFT JOIN email_response_states er ON er.participant_id = p.id WHERE COALESCE(er.status, 'NOT_SENT') = 'NOT_SENT'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM events WHERE archived = 0 AND registration_status = 'OPEN'").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM export_logs").first<{ count: number }>(),
+  ]);
+  const [eventCounts, packageCounts, recentPayments] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT e.id, e.name, COUNT(r.id) AS count
+       FROM events e LEFT JOIN registrations r ON r.event_id = e.id AND r.status = 'CONFIRMED'
+       WHERE e.archived = 0 GROUP BY e.id, e.name ORDER BY count DESC`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT p.id, p.name, COUNT(DISTINCT oi.order_id) AS count
+       FROM packages p
+       JOIN package_versions pv ON pv.package_id = p.id
+       JOIN order_items oi ON oi.package_version_id = pv.id
+       JOIN orders o ON o.id = oi.order_id AND o.status = 'CONFIRMED'
+       GROUP BY p.id, p.name ORDER BY count DESC`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT ps.id, ps.status, ps.review_status, ps.submitted_at, ps.amount_expected_paise,
+              p.cryptera_id, p.full_name
+       FROM payment_submissions ps
+       JOIN participants p ON p.id = ps.participant_id
+       ORDER BY ps.submitted_at DESC LIMIT 10`,
+    ).all(),
+  ]);
   return ok({
     participantCount: participantCount?.count ?? 0,
+    confirmedRegistrations: confirmedRegistrations?.count ?? 0,
+    pendingPaymentSubmissions: pendingPayments?.count ?? 0,
+    verifiedPayments: verifiedPayments?.count ?? 0,
+    rejectedPayments: rejectedPayments?.count ?? 0,
+    totalOrderValuePaise: orderValue?.value ?? 0,
+    emailResponsesRemaining: emailRemaining?.count ?? 0,
+    eventWiseRegistrationCounts: eventCounts.results,
+    packageWiseRegistrationCounts: packageCounts.results,
+    recentPaymentActivity: recentPayments.results,
     openEventCount: openEvents?.count ?? 0,
     exportCount: recentExports?.count ?? 0,
   });
@@ -1190,16 +1633,60 @@ app.get("/api/admin/participants", async (c) => {
   const limit = Math.min(Number(c.req.query("limit") ?? 50), 100);
   const offset = Math.max(Number(c.req.query("offset") ?? 0), 0);
   const search = c.req.query("search")?.trim();
-  let sql = `SELECT id, cryptera_id, full_name, normalized_email, mobile_number,
-                    institution_name, department, study_year, status, created_at
-             FROM participants`;
+  let sql = `SELECT DISTINCT p.id, p.cryptera_id, p.full_name, p.normalized_email, p.mobile_number,
+                    p.institution_name, p.degree_name, p.department, p.study_year, p.status, p.created_at
+             FROM participants p`;
   const values: unknown[] = [];
   if (search) {
-    sql += ` WHERE cryptera_id LIKE ? OR normalized_email LIKE ? OR institution_name LIKE ? OR department LIKE ?`;
+    sql += ` WHERE p.cryptera_id LIKE ? OR p.full_name LIKE ? OR p.normalized_email LIKE ? OR p.mobile_number LIKE ?`;
     const term = `%${search}%`;
     values.push(term, term, term, term);
   }
-  sql += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+  const appendWhere = () => sql.includes(" WHERE ") ? " AND" : " WHERE";
+  const filters: Array<[string, string]> = [
+    ["college", "p.institution_name"],
+    ["degree", "p.degree_name"],
+    ["department", "p.department"],
+    ["year", "p.study_year"],
+  ];
+  for (const [queryKey, column] of filters) {
+    const value = c.req.query(queryKey)?.trim();
+    if (value) {
+      sql += `${appendWhere()} ${column} = ?`;
+      values.push(value);
+    }
+  }
+  const eventId = c.req.query("event")?.trim();
+  if (eventId) {
+    sql += `${appendWhere()} EXISTS (SELECT 1 FROM registrations r WHERE r.participant_id = p.id AND r.event_id = ?)`;
+    values.push(eventId);
+  }
+  const packageId = c.req.query("package")?.trim();
+  if (packageId) {
+    sql += `${appendWhere()} EXISTS (
+      SELECT 1 FROM order_items oi
+      JOIN package_versions pv ON pv.id = oi.package_version_id
+      JOIN orders o ON o.id = oi.order_id
+      WHERE oi.order_id IS NOT NULL AND o.participant_id = p.id AND pv.package_id = ?)`;
+    values.push(packageId);
+  }
+  const registrationStatus = c.req.query("registrationStatus")?.trim();
+  if (registrationStatus) {
+    sql += `${appendWhere()} EXISTS (SELECT 1 FROM registrations r WHERE r.participant_id = p.id AND r.status = ?)`;
+    values.push(registrationStatus);
+  }
+  const paymentStatus = c.req.query("paymentStatus")?.trim();
+  if (paymentStatus) {
+    sql += `${appendWhere()} EXISTS (SELECT 1 FROM payment_submissions ps WHERE ps.participant_id = p.id AND ps.status = ?)`;
+    values.push(paymentStatus);
+  }
+  const registrationDate = c.req.query("registrationDate")?.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(registrationDate ?? "")) {
+    const start = Date.parse(`${registrationDate}T00:00:00Z`);
+    sql += `${appendWhere()} p.created_at >= ? AND p.created_at < ?`;
+    values.push(start, start + 24 * 60 * 60 * 1000);
+  }
+  sql += ` ORDER BY p.created_at DESC LIMIT ? OFFSET ?`;
   values.push(limit, offset);
   const result = await c.env.DB.prepare(sql).bind(...values).all();
   return ok({ participants: result.results, limit, offset });
@@ -1269,7 +1756,7 @@ app.get("/api/admin/participants/:id", async (c) => {
     .first();
   if (!participant) return fail("Participant not found", 404, "NOT_FOUND");
   const participantId = c.req.param("id");
-  const [orders, entitlements, payments, response] = await Promise.all([
+  const [orders, entitlements, registrations, payments, paymentReviews, packageEntitlements, response, corrections] = await Promise.all([
     c.env.DB.prepare(
       "SELECT id, order_number, status, subtotal_paise, discount_paise, total_paise, price_snapshot_json, created_at FROM orders WHERE participant_id = ? ORDER BY created_at DESC",
     ).bind(participantId).all(),
@@ -1284,16 +1771,108 @@ app.get("/api/admin/participants/:id", async (c) => {
        FROM payment_submissions ps WHERE ps.participant_id = ? ORDER BY ps.submitted_at DESC`,
     ).bind(participantId).all(),
     c.env.DB.prepare(
+      `SELECT r.id, r.order_id, r.event_id, r.status, r.confirmed_at, r.created_at,
+              e.name AS event_name
+       FROM registrations r JOIN events e ON e.id = r.event_id
+       WHERE r.participant_id = ? ORDER BY r.created_at DESC`,
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
+      `SELECT pr.id, pr.payment_submission_id, pr.reviewer_id, pr.decision, pr.note,
+              pr.amount_received_paise, pr.verification_result,
+              pr.verification_password_verified, pr.exception_reason, pr.reviewed_at,
+              u.email AS reviewer_email
+       FROM payment_reviews pr
+       LEFT JOIN user u ON u.id = pr.reviewer_id
+       WHERE pr.payment_submission_id IN (
+         SELECT id FROM payment_submissions WHERE participant_id = ?
+       ) ORDER BY pr.reviewed_at DESC`,
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
+      `SELECT oi.id, oi.order_id, oi.item_type, oi.unit_price_paise,
+              oi.line_total_paise, pv.package_id, p.name AS package_name
+       FROM order_items oi
+       LEFT JOIN package_versions pv ON pv.id = oi.package_version_id
+       LEFT JOIN packages p ON p.id = pv.package_id
+       JOIN orders o ON o.id = oi.order_id
+       WHERE o.participant_id = ? ORDER BY oi.created_at DESC`,
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
       "SELECT status, sent_at, sent_by, last_export_at, last_export_by, updated_at FROM email_response_states WHERE participant_id = ? LIMIT 1",
     ).bind(participantId).first(),
+    c.env.DB.prepare(
+      "SELECT id, actor_id, reason, changes_json, created_at FROM participant_corrections WHERE participant_id = ? ORDER BY created_at DESC",
+    ).bind(participantId).all(),
   ]);
   return ok({
     participant,
     orders: orders.results,
     entitlements: entitlements.results,
+    registrations: registrations.results,
     paymentSubmissions: payments.results,
+    paymentReviewHistory: paymentReviews.results,
+    packageEntitlements: packageEntitlements.results,
     emailResponse: response ?? { status: "NOT_SENT" },
+    correctionHistory: corrections.results,
   });
+});
+
+app.patch("/api/su/participants/:id/correct", async (c) => {
+  const authorized = await staffMiddleware(c, "participants.manage", "SUPERUSER");
+  if (authorized instanceof Response) return authorized;
+  const body = await readJson(c.req.raw, z.object({
+    reason: z.string().trim().min(10).max(2000),
+    changes: z.record(z.string(), z.unknown()).refine((value) => Object.keys(value).length > 0),
+  }));
+  if (!body) return fail("A reason and at least one correction are required", 422, "VALIDATION_ERROR");
+  const id = c.req.param("id");
+  const participant = await c.env.DB.prepare(
+    "SELECT id FROM participants WHERE id = ? LIMIT 1",
+  ).bind(id).first<{ id: string }>();
+  if (!participant) return fail("Participant not found", 404, "NOT_FOUND");
+  const allowed: Record<string, string> = {
+    fullName: "full_name",
+    email: "normalized_email",
+    mobileNumber: "mobile_number",
+    institutionName: "institution_name",
+    institutionCity: "institution_city",
+    institutionState: "institution_state",
+    degreeLevel: "degree_level",
+    degreeName: "degree_name",
+    department: "department",
+    studyYear: "study_year",
+    graduationYear: "graduation_year",
+    status: "status",
+  };
+  const fields: string[] = [];
+  const values: unknown[] = [];
+  for (const [key, value] of Object.entries(body.changes)) {
+    const column = allowed[key];
+    if (!column) continue;
+    fields.push(`${column} = ?`);
+    if (key === "email" && typeof value === "string") values.push(value.trim().toLowerCase());
+    else values.push(value);
+  }
+  if (!fields.length) return fail("No supported correction fields provided", 422, "VALIDATION_ERROR");
+  const now = Date.now();
+  fields.push("updated_at = ?");
+  values.push(now, id);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE participants SET ${fields.join(", ")} WHERE id = ?`).bind(...values),
+    c.env.DB.prepare(
+      `INSERT INTO participant_corrections
+       (id, participant_id, actor_id, reason, changes_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(uuid(), id, authorized.userId, body.reason, JSON.stringify(body.changes), now),
+  ]);
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "PARTICIPANT_SUPERUSER_CORRECTED",
+    entityType: "participant",
+    entityId: id,
+    changes: { reason: body.reason, corrections: body.changes },
+    request: c.req.raw,
+  });
+  return ok({ corrected: true, participantId: id });
 });
 
 app.get("/api/admin/events", async (c) => {
@@ -1775,15 +2354,87 @@ async function pbkdf2Hash(password: string): Promise<string> {
 app.get("/api/su/dashboard", async (c) => {
   const authorized = await staffMiddleware(c, undefined, "SUPERUSER");
   if (authorized instanceof Response) return authorized;
-  const [staff, participants, audit] = await Promise.all([
+  const [
+    staff,
+    participants,
+    audit,
+    confirmedRegistrations,
+    paymentStats,
+    orderValue,
+    qrAccounts,
+    staffActivity,
+  ] = await Promise.all([
     c.env.DB.prepare("SELECT COUNT(*) AS count FROM staff_profiles").first<{ count: number }>(),
     c.env.DB.prepare("SELECT COUNT(*) AS count FROM participants").first<{ count: number }>(),
     c.env.DB.prepare("SELECT COUNT(*) AS count FROM audit_logs").first<{ count: number }>(),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM registrations WHERE status = 'CONFIRMED'").first<{ count: number }>(),
+    c.env.DB.prepare(
+      `SELECT status, COUNT(*) AS count
+       FROM payment_submissions GROUP BY status`,
+    ).all(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(total_paise), 0) AS value FROM orders WHERE status = 'CONFIRMED'").first<{ value: number }>(),
+    c.env.DB.prepare(
+      `SELECT qa.id, qa.account_id, qa.display_label,
+              COUNT(qv.id) AS version_count,
+              SUM(CASE WHEN ps.qr_account_id = qa.id THEN 1 ELSE 0 END) AS payment_count
+       FROM qr_accounts qa
+       LEFT JOIN qr_versions qv ON qv.qr_account_id = qa.id
+       LEFT JOIN payment_submissions ps ON ps.qr_account_id = qa.id
+       GROUP BY qa.id, qa.account_id, qa.display_label
+       ORDER BY payment_count DESC`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT reviewer_id, COUNT(*) AS review_count,
+              SUM(CASE WHEN decision = 'VERIFIED' THEN 1 ELSE 0 END) AS verified_count,
+              SUM(CASE WHEN decision = 'REJECTED' THEN 1 ELSE 0 END) AS rejected_count
+       FROM payment_reviews GROUP BY reviewer_id ORDER BY review_count DESC`,
+    ).all(),
+  ]);
+  const [eventPerformance, packagePerformance, schedule, alerts] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT e.id, e.name, COUNT(r.id) AS confirmed_registrations,
+              (e.capacity_limit - COUNT(r.id)) AS remaining_seats
+       FROM events e LEFT JOIN registrations r ON r.event_id = e.id AND r.status = 'CONFIRMED'
+       WHERE e.archived = 0 GROUP BY e.id, e.name, e.capacity_limit`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT p.id, p.name, COUNT(DISTINCT oi.order_id) AS confirmed_orders
+       FROM packages p
+       JOIN package_versions pv ON pv.package_id = p.id
+       JOIN order_items oi ON oi.package_version_id = pv.id
+       JOIN orders o ON o.id = oi.order_id AND o.status = 'CONFIRMED'
+       GROUP BY p.id, p.name`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT id, name, event_date, start_time, end_time, registration_status
+       FROM events WHERE archived = 0 ORDER BY event_date ASC, start_time ASC`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT 'PAYMENT_AMOUNT_MISMATCH' AS alert_type, COUNT(*) AS count
+       FROM payment_submissions WHERE review_status = 'AMOUNT_MISMATCH'
+       UNION ALL
+       SELECT 'EXPIRED_RESERVATIONS', COUNT(*) FROM capacity_reservations WHERE status = 'EXPIRED'
+       UNION ALL
+       SELECT 'PASSWORD_LOCKOUT_CANDIDATES', COUNT(DISTINCT staff_id)
+       FROM payment_verification_attempts WHERE success = 0 AND attempted_at > ?`,
+    ).bind(Date.now() - 15 * 60 * 1000).all(),
   ]);
   return ok({
     staffCount: staff?.count ?? 0,
     participantCount: participants?.count ?? 0,
     auditCount: audit?.count ?? 0,
+    overallRegistrationStats: {
+      participantCount: participants?.count ?? 0,
+      confirmedRegistrations: confirmedRegistrations?.count ?? 0,
+    },
+    paymentStats: paymentStats.results,
+    totalConfirmedOrderValuePaise: orderValue?.value ?? 0,
+    eventPerformance: eventPerformance.results,
+    packagePerformance: packagePerformance.results,
+    qrUsageOverview: qrAccounts.results,
+    staffVerificationActivity: staffActivity.results,
+    registrationSchedule: schedule.results,
+    systemAlerts: alerts.results,
   });
 });
 
