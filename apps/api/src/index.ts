@@ -120,6 +120,201 @@ app.get("/api/public/registration-settings", async (c) => {
   });
 });
 
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function pbkdf2Verify(password: string, encoded: string): Promise<boolean> {
+  const parts = encoded.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
+  const iterations = Number(parts[1]);
+  const saltBytes = new Uint8Array((parts[2].match(/.{2}/g) ?? []).map((byte) => parseInt(byte, 16)));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  const actual = Array.from(new Uint8Array(bits), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return actual === parts[3];
+}
+
+async function releaseExpiredReservations(db: D1Database, now: number) {
+  await db.prepare(
+    `UPDATE capacity_reservations
+     SET status = 'EXPIRED', released_at = ?, release_reason = 'RESERVATION_EXPIRED', updated_at = ?
+     WHERE status = 'RESERVED' AND expires_at <= ?`,
+  ).bind(now, now, now).run();
+}
+
+async function getParticipantByAccessToken(db: D1Database, token: string) {
+  const tokenHash = await sha256Hex(token);
+  const row = await db.prepare(
+    `SELECT p.* FROM participant_access_tokens t
+     JOIN participants p ON p.id = t.participant_id
+     WHERE t.token_hash = ? AND t.expires_at > ? LIMIT 1`,
+  ).bind(tokenHash, Date.now()).first<Record<string, unknown>>();
+  return row;
+}
+
+app.get("/api/public/events", async (c) => {
+  const category = c.req.query("category")?.trim();
+  const search = c.req.query("search")?.trim();
+  let sql = `SELECT e.id, e.name, e.slug, c.name AS category, c.slug AS category_slug,
+                    e.description, e.rules, e.venue, e.event_date, e.start_time, e.end_time,
+                    e.registration_status, e.archived, e.capacity_limit, e.capacity_unlimited,
+                    pv.price_paise
+             FROM events e
+             JOIN event_categories c ON c.id = e.category_id
+             LEFT JOIN event_price_versions pv ON pv.id =
+               (SELECT pv2.id FROM event_price_versions pv2 WHERE pv2.event_id = e.id ORDER BY pv2.version_number DESC LIMIT 1)
+             WHERE e.archived = 0`;
+  const values: unknown[] = [];
+  if (category) {
+    sql += " AND (c.slug = ? OR c.name = ?)";
+    values.push(category, category);
+  }
+  if (search) {
+    sql += " AND (e.name LIKE ? OR e.description LIKE ?)";
+    values.push(`%${search}%`, `%${search}%`);
+  }
+  sql += " ORDER BY e.display_order ASC, e.name ASC";
+  const result = await c.env.DB.prepare(sql).bind(...values).all();
+  return ok({ events: result.results });
+});
+
+app.get("/api/public/events/:id", async (c) => {
+  const result = await c.env.DB.prepare(
+    `SELECT e.id, e.name, e.slug, c.name AS category, c.slug AS category_slug,
+            e.description, e.rules, e.venue, e.event_date, e.start_time, e.end_time,
+            e.registration_status, e.archived, e.capacity_limit, e.capacity_unlimited,
+            pv.price_paise
+     FROM events e
+     JOIN event_categories c ON c.id = e.category_id
+     LEFT JOIN event_price_versions pv ON pv.id =
+       (SELECT pv2.id FROM event_price_versions pv2 WHERE pv2.event_id = e.id ORDER BY pv2.version_number DESC LIMIT 1)
+     WHERE e.id = ? AND e.archived = 0 LIMIT 1`,
+  ).bind(c.req.param("id")).first();
+  if (!result) return fail("Event not found", 404, "NOT_FOUND");
+  return ok(result);
+});
+
+app.get("/api/public/packages", async (c) => {
+  const result = await c.env.DB.prepare(
+    `SELECT p.id, p.name, p.slug, p.description, p.active,
+            pv.id AS version_id, pv.version_number, pv.price_paise
+     FROM packages p
+     LEFT JOIN package_versions pv ON pv.id =
+       (SELECT pv2.id FROM package_versions pv2 WHERE pv2.package_id = p.id ORDER BY pv2.version_number DESC LIMIT 1)
+     WHERE p.active = 1
+     ORDER BY p.created_at DESC`,
+  ).all();
+  return ok({ packages: result.results });
+});
+
+app.get("/api/public/packages/:id", async (c) => {
+  const id = c.req.param("id");
+  const packageRow = await c.env.DB.prepare(
+    `SELECT p.id, p.name, p.slug, p.description, p.active,
+            pv.id AS version_id, pv.version_number, pv.price_paise
+     FROM packages p
+     LEFT JOIN package_versions pv ON pv.id =
+       (SELECT pv2.id FROM package_versions pv2 WHERE pv2.package_id = p.id ORDER BY pv2.version_number DESC LIMIT 1)
+     WHERE p.id = ? AND p.active = 1 LIMIT 1`,
+  ).bind(id).first();
+  if (!packageRow) return fail("Package not found", 404, "NOT_FOUND");
+  const items = await c.env.DB.prepare(
+    `SELECT e.id, e.name, e.slug
+     FROM package_versions pv
+     JOIN package_version_items pvi ON pvi.package_version_id = pv.id
+     JOIN events e ON e.id = pvi.event_id
+     WHERE pv.id = ?`,
+  ).bind((packageRow as { version_id: string }).version_id).all();
+  return ok({ ...(packageRow as object), events: items.results });
+});
+
+app.post("/api/public/email-verification/request", async (c) => {
+  const body = await readJson(c.req.raw, z.object({
+    email: z.email().transform((value) => value.trim().toLowerCase()),
+    purpose: z.enum(["REGISTRATION", "ACCESS"]).default("REGISTRATION"),
+  }));
+  if (!body) return fail("Invalid email verification request", 422, "VALIDATION_ERROR");
+  const participant = await c.env.DB.prepare(
+    "SELECT id FROM participants WHERE normalized_email = ? LIMIT 1",
+  ).bind(body.email).first<{ id: string }>();
+  if (body.purpose === "REGISTRATION" && participant) {
+    return fail("A participant is already registered with this email", 409, "DUPLICATE_EMAIL");
+  }
+  if (body.purpose === "ACCESS" && !participant) {
+    return fail("No participant is registered with this email", 404, "PARTICIPANT_NOT_FOUND");
+  }
+  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+  const id = uuid();
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO participant_email_verifications
+     (id, email_normalized, code_hash, purpose, participant_id, attempt_count, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+  ).bind(id, body.email, await sha256Hex(code), body.purpose, participant?.id ?? null, now + 10 * 60 * 1000, now).run();
+  await writeAudit(c.env.DB, {
+    action: "EMAIL_VERIFICATION_REQUESTED",
+    entityType: "participant_email_verification",
+    entityId: id,
+    changes: { email: body.email, purpose: body.purpose },
+    request: c.req.raw,
+  });
+  return ok({
+    verificationId: id,
+    expiresInSeconds: 600,
+    ...(c.get("env").ENVIRONMENT === "development" ? { devCode: code } : {}),
+  });
+});
+
+app.post("/api/public/email-verification/verify", async (c) => {
+  const body = await readJson(c.req.raw, z.object({
+    verificationId: z.string().uuid(),
+    code: z.string().trim().regex(/^\d{6}$/),
+  }));
+  if (!body) return fail("Invalid verification payload", 422, "VALIDATION_ERROR");
+  const row = await c.env.DB.prepare(
+    `SELECT id, email_normalized, code_hash, purpose, participant_id, attempt_count, expires_at, verified_at
+     FROM participant_email_verifications WHERE id = ? LIMIT 1`,
+  ).bind(body.verificationId).first<{ id: string; email_normalized: string; code_hash: string; purpose: string; participant_id: string | null; attempt_count: number; expires_at: number; verified_at: number | null }>();
+  if (!row) return fail("Verification request not found", 404, "NOT_FOUND");
+  if (row.verified_at) return fail("Verification code was already used", 409, "ALREADY_VERIFIED");
+  if (row.expires_at < Date.now()) return fail("Verification code has expired", 410, "VERIFICATION_EXPIRED");
+  if (row.attempt_count >= 5) return fail("Too many verification attempts", 429, "TOO_MANY_ATTEMPTS");
+  if (await sha256Hex(body.code) !== row.code_hash) {
+    await c.env.DB.prepare(
+      "UPDATE participant_email_verifications SET attempt_count = attempt_count + 1 WHERE id = ?",
+    ).bind(row.id).run();
+    return fail("Invalid verification code", 401, "INVALID_VERIFICATION_CODE");
+  }
+  const now = Date.now();
+  await c.env.DB.prepare(
+    "UPDATE participant_email_verifications SET verified_at = ? WHERE id = ?",
+  ).bind(now, row.id).run();
+  let participantId = row.participant_id;
+  let accessToken: string | undefined;
+  if (row.purpose === "ACCESS" && participantId) {
+    accessToken = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+    await c.env.DB.prepare(
+      `INSERT INTO participant_access_tokens (token_hash, participant_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?)`,
+    ).bind(await sha256Hex(accessToken), participantId, now + 24 * 60 * 60 * 1000, now).run();
+  }
+  return ok({ verified: true, participantId, ...(accessToken ? { accessToken } : {}) });
+});
+
+app.get("/api/public/participant/me", async (c) => {
+  const token = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "") ?? c.req.query("accessToken");
+  if (!token) return fail("Participant access token required", 401, "UNAUTHENTICATED");
+  const participant = await getParticipantByAccessToken(c.env.DB, token);
+  if (!participant) return fail("Participant session is invalid or expired", 401, "UNAUTHENTICATED");
+  return ok(participant);
+});
+
 app.get("/api/public/registration-form", async (c) => {
   const control = await c.env.DB
     .prepare(
@@ -157,7 +352,370 @@ app.get("/api/public/registration-form", async (c) => {
   });
 });
 
-app.post("/api/public/test-registration", async (c) => {
+const orderSelectionSchema = z.object({
+  participantId: z.string().uuid(),
+  eventIds: z.array(z.string().uuid()).default([]),
+  packageIds: z.array(z.string().uuid()).default([]),
+  idempotencyKey: z.string().trim().min(1).max(200).optional(),
+});
+
+async function calculateOrderSelection(db: D1Database, body: z.infer<typeof orderSelectionSchema>) {
+  const participant = await db.prepare(
+    "SELECT id FROM participants WHERE id = ? LIMIT 1",
+  ).bind(body.participantId).first<{ id: string }>();
+  if (!participant) throw { status: 404, code: "PARTICIPANT_NOT_FOUND", message: "Participant not found" };
+
+  let subtotal = 0;
+  const entitlements = new Map<string, { source: "EVENT" | "PACKAGE"; sourceId: string }>();
+  const items: Array<Record<string, unknown>> = [];
+
+  for (const eventId of [...new Set(body.eventIds)]) {
+    const event = await db.prepare(
+      `SELECT e.id, e.name, e.archived, e.registration_status,
+              pv.id AS price_version_id, pv.price_paise
+       FROM events e
+       LEFT JOIN event_price_versions pv ON pv.id =
+         (SELECT pv2.id FROM event_price_versions pv2 WHERE pv2.event_id = e.id ORDER BY pv2.version_number DESC LIMIT 1)
+       WHERE e.id = ? LIMIT 1`,
+    ).bind(eventId).first<{ id: string; name: string; archived: number; registration_status: string; price_version_id: string | null; price_paise: number }>();
+    if (!event) throw { status: 404, code: "EVENT_NOT_FOUND", message: "Selected event not found" };
+    if (event.archived === 1 || event.registration_status !== "OPEN") {
+      throw { status: 409, code: "EVENT_NOT_AVAILABLE", message: `${event.name} is not available for registration` };
+    }
+    const price = Number(event.price_paise ?? 0);
+    subtotal += price;
+    if (entitlements.has(eventId)) {
+      throw { status: 409, code: "DUPLICATE_EVENT_ENTITLEMENT", message: `Duplicate entitlement: ${event.name} was selected more than once` };
+    }
+    entitlements.set(eventId, { source: "EVENT", sourceId: eventId });
+    items.push({ itemType: "EVENT", eventId, eventPriceVersionId: event.price_version_id, name: event.name, unitPricePaise: price, lineTotalPaise: price });
+  }
+
+  for (const packageId of [...new Set(body.packageIds)]) {
+    const packageRow = await db.prepare(
+      `SELECT p.id, p.name, p.active, pv.id AS version_id, pv.price_paise
+       FROM packages p
+       LEFT JOIN package_versions pv ON pv.id =
+         (SELECT pv2.id FROM package_versions pv2 WHERE pv2.package_id = p.id ORDER BY pv2.version_number DESC LIMIT 1)
+       WHERE p.id = ? LIMIT 1`,
+    ).bind(packageId).first<{ id: string; name: string; active: number; version_id: string; price_paise: number }>();
+    if (!packageRow) throw { status: 404, code: "PACKAGE_NOT_FOUND", message: "Selected package not found" };
+    if (!packageRow.active) throw { status: 409, code: "PACKAGE_NOT_AVAILABLE", message: `${packageRow.name} is not available` };
+    const packageEvents = await db.prepare(
+      "SELECT event_id FROM package_version_items WHERE package_version_id = ?",
+    ).bind(packageRow.version_id).all<{ event_id: string }>();
+    for (const packageEvent of packageEvents.results) {
+      const eventId = packageEvent.event_id;
+      const existing = entitlements.get(eventId);
+      if (existing) {
+        throw { status: 409, code: "DUPLICATE_EVENT_ENTITLEMENT", message: `Duplicate entitlement: this event is included in ${packageRow.name} and is already selected` };
+      }
+      entitlements.set(eventId, { source: "PACKAGE", sourceId: packageId });
+    }
+    const price = Number(packageRow.price_paise ?? 0);
+    subtotal += price;
+    items.push({ itemType: "PACKAGE", packageId, packageVersionId: packageRow.version_id, name: packageRow.name, unitPricePaise: price, lineTotalPaise: price });
+  }
+
+  const discount = 0;
+  return { subtotalPaise: subtotal, discountPaise: discount, totalPaise: subtotal - discount, items, entitlements: [...entitlements.entries()] };
+}
+
+async function publicOrderHandler(c: Context<AppEnv>) {
+  const body = await readJson(c.req.raw, orderSelectionSchema);
+  if (!body) return fail("Invalid order payload", 422, "VALIDATION_ERROR");
+  const control = await c.env.DB.prepare(
+    "SELECT registration_enabled, opens_at, closes_at, emergency_closed, maintenance_mode FROM registration_control WHERE id = 'registration-control-main' LIMIT 1",
+  ).first<{ registration_enabled: number; opens_at: number | null; closes_at: number | null; emergency_closed: number; maintenance_mode: number }>();
+  const now = Date.now();
+  if (!control?.registration_enabled || control.emergency_closed || control.maintenance_mode) return fail("Registration is currently closed", 403, "REGISTRATION_CLOSED");
+  if (control.opens_at && now < control.opens_at) return fail("Registration is not open yet", 403, "REGISTRATION_NOT_OPEN");
+  if (control.closes_at && now > control.closes_at) return fail("Registration has closed", 403, "REGISTRATION_CLOSED");
+
+  let calculated;
+  try {
+    calculated = await calculateOrderSelection(c.env.DB, body);
+  } catch (error) {
+    const issue = error as { status?: number; code?: string; message?: string };
+    if (issue.status) return fail(issue.message ?? "Invalid selection", issue.status, issue.code);
+    throw error;
+  }
+
+  if (body.idempotencyKey) {
+    const existing = await c.env.DB.prepare(
+      "SELECT id, order_number, status, subtotal_paise, discount_paise, total_paise, price_snapshot_json, created_at FROM orders WHERE idempotency_key = ? LIMIT 1",
+    ).bind(body.idempotencyKey).first();
+    if (existing) return ok(existing);
+  }
+
+  for (const [eventId] of calculated.entitlements) {
+    const event = await c.env.DB.prepare(
+      "SELECT id, capacity_limit, capacity_unlimited FROM events WHERE id = ? LIMIT 1",
+    ).bind(eventId).first<{ id: string; capacity_limit: number | null; capacity_unlimited: number }>();
+    if (!event) continue;
+    if (!event.capacity_unlimited && event.capacity_limit !== null) {
+      await releaseExpiredReservations(c.env.DB, now);
+      const capacity = await c.env.DB.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM registrations r WHERE r.event_id = ? AND r.status = 'CONFIRMED') +
+           (SELECT COUNT(*) FROM capacity_reservations cr WHERE cr.event_id = ? AND cr.status = 'RESERVED' AND cr.expires_at > ?) AS used`,
+      ).bind(eventId, eventId, now).first<{ used: number }>();
+      if (Number(capacity?.used ?? 0) >= event.capacity_limit) {
+        return fail("No seats available for one of the selected events", 409, "CAPACITY_UNAVAILABLE");
+      }
+    }
+  }
+
+  const orderId = uuid();
+  const orderNumber = `CRY-${new Date(now).toISOString().slice(0, 10).replace(/-/g, "")}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const priceSnapshot = JSON.stringify({
+    calculatedAt: now,
+    subtotalPaise: calculated.subtotalPaise,
+    discountPaise: calculated.discountPaise,
+    totalPaise: calculated.totalPaise,
+    items: calculated.items,
+  });
+  const statements = [c.env.DB.prepare(
+    `INSERT INTO orders
+     (id, participant_id, order_number, idempotency_key, status, subtotal_paise, discount_paise, total_paise, currency, price_snapshot_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, 'INR', ?, ?, ?)`,
+  ).bind(orderId, body.participantId, orderNumber, body.idempotencyKey ?? null,
+    calculated.subtotalPaise, calculated.discountPaise, calculated.totalPaise, priceSnapshot, now, now)];
+
+  const reservationSecondsSetting = await c.env.DB.prepare(
+    "SELECT value_json FROM system_settings WHERE key = 'reservationExpirySeconds' LIMIT 1",
+  ).first<{ value_json: string }>();
+  let reservationSeconds = 30 * 60;
+  if (reservationSecondsSetting) {
+    try { reservationSeconds = Math.max(60, Number(JSON.parse(reservationSecondsSetting.value_json))); } catch { /* use default */ }
+  }
+  const expiresAt = now + reservationSeconds * 1000;
+
+  for (const item of calculated.items) {
+    const itemId = uuid();
+    item.id = itemId;
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO order_items
+       (id, order_id, item_type, event_id, package_id, package_version_id, event_price_version_id,
+        quantity, unit_price_paise, line_total_paise, snapshot_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+    ).bind(itemId, orderId, String(item.itemType), item.eventId ?? null, item.packageId ?? null,
+      item.packageVersionId ?? null, item.eventPriceVersionId ?? null,
+      Number(item.unitPricePaise), Number(item.lineTotalPaise), JSON.stringify(item), now, now));
+  }
+
+  for (const [eventId, entitlement] of calculated.entitlements) {
+    const entitlementId = uuid();
+    const sourceItem = calculated.items.find((item) =>
+      entitlement.source === "EVENT"
+        ? item.itemType === "EVENT" && item.eventId === eventId
+        : item.itemType === "PACKAGE" && item.packageId === entitlement.sourceId,
+    );
+    if (!sourceItem?.id) {
+      return fail("Could not snapshot selected entitlements", 500, "ORDER_SNAPSHOT_ERROR");
+    }
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO order_item_entitlements
+       (id, order_id, order_item_id, participant_id, event_id, status, snapshot_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
+    ).bind(entitlementId, orderId, String(sourceItem.id), body.participantId, eventId,
+      JSON.stringify(entitlement), now, now));
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO capacity_reservations
+       (id, event_id, participant_id, order_id, seats, status, reserved_at, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'RESERVED', ?, ?, ?, ?)`,
+    ).bind(uuid(), eventId, body.participantId, orderId, now, expiresAt, now, now));
+  }
+  if (calculated.totalPaise === 0) {
+    statements.push(c.env.DB.prepare(
+      "UPDATE orders SET status = 'CONFIRMED', updated_at = ? WHERE id = ?",
+    ).bind(now, orderId));
+    statements.push(c.env.DB.prepare(
+      "UPDATE order_item_entitlements SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE order_id = ?",
+    ).bind(now, now, orderId));
+    statements.push(c.env.DB.prepare(
+      "UPDATE capacity_reservations SET status = 'CONFIRMED', updated_at = ? WHERE order_id = ?",
+    ).bind(now, orderId));
+    for (const [eventId] of calculated.entitlements) {
+      statements.push(c.env.DB.prepare(
+        `INSERT INTO registrations
+         (id, participant_id, order_id, event_id, status, entitlement_id, confirmed_at,
+          registration_snapshot_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'CONFIRMED', NULL, ?, '{}', ?, ?)
+         ON CONFLICT(participant_id, event_id) DO UPDATE SET status = 'CONFIRMED',
+         confirmed_at = COALESCE(confirmed_at, excluded.confirmed_at),
+         updated_at = excluded.updated_at`,
+      ).bind(uuid(), body.participantId, orderId, eventId, now, now, now));
+    }
+  }
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB, {
+    action: "ORDER_CREATED",
+    entityType: "order",
+    entityId: orderId,
+    changes: { participantId: body.participantId, orderNumber, totalPaise: calculated.totalPaise },
+    request: c.req.raw,
+  });
+  return ok({ id: orderId, orderNumber, status: "PENDING", ...calculated, priceSnapshot: JSON.parse(priceSnapshot) }, 201);
+}
+
+app.post("/api/public/orders/preview", async (c) => publicOrderHandlerPreview(c));
+app.post("/api/public/checkout/preview", async (c) => publicOrderHandlerPreview(c));
+
+async function publicOrderHandlerPreview(c: Context<AppEnv>) {
+  const body = await readJson(c.req.raw, orderSelectionSchema);
+  if (!body) return fail("Invalid order payload", 422, "VALIDATION_ERROR");
+  try {
+    const calculated = await calculateOrderSelection(c.env.DB, body);
+    return ok({ subtotalPaise: calculated.subtotalPaise, discountPaise: calculated.discountPaise, totalPaise: calculated.totalPaise, items: calculated.items });
+  } catch (error) {
+    const issue = error as { status?: number; code?: string; message?: string };
+    if (issue.status) return fail(issue.message ?? "Invalid selection", issue.status, issue.code);
+    throw error;
+  }
+}
+
+app.post("/api/public/orders", async (c) => publicOrderHandler(c));
+app.post("/api/public/checkout", async (c) => publicOrderHandler(c));
+
+app.get("/api/public/orders/:id", async (c) => {
+  const order = await c.env.DB.prepare(
+    "SELECT * FROM orders WHERE id = ? LIMIT 1",
+  ).bind(c.req.param("id")).first();
+  if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  const items = await c.env.DB.prepare(
+    "SELECT * FROM order_items WHERE order_id = ?",
+  ).bind(c.req.param("id")).all();
+  return ok({ order, items: items.results });
+});
+
+app.get("/api/public/active-qr", async (c) => {
+  const account = await c.env.DB.prepare(
+    `SELECT qa.id, qa.account_id, qa.display_label, qa.upi_id, qa.account_holder_label,
+            qv.id AS version_id, qv.version_number, qv.r2_object_key
+     FROM qr_accounts qa
+     JOIN qr_versions qv ON qv.id =
+       (SELECT qv2.id FROM qr_versions qv2 WHERE qv2.qr_account_id = qa.id AND qv2.active = 1 ORDER BY qv2.version_number DESC LIMIT 1)
+     WHERE qa.active = 1
+     ORDER BY qa.created_at ASC LIMIT 1`,
+  ).first();
+  if (!account) return ok({ qr: null });
+  return ok({ qr: account });
+});
+
+const paymentSubmissionBodySchema = z.object({
+  orderId: z.string().uuid(),
+  participantId: z.string().uuid().optional(),
+  transactionReference: transactionReferenceSchema,
+  amountReportedPaise: z.number().int().nonnegative(),
+  paymentDateTime: z.union([z.string().datetime({ offset: true }), z.string().datetime()]),
+  proofObjectKey: z.string().trim().max(500).optional(),
+  qrAccountId: z.string().uuid().optional(),
+  qrVersionId: z.string().uuid().optional(),
+});
+
+async function paymentSubmissionHandler(c: Context<AppEnv>) {
+  const body = await readJson(c.req.raw, paymentSubmissionBodySchema);
+  if (!body) return fail("Invalid payment submission", 422, "VALIDATION_ERROR");
+  const order = await c.env.DB.prepare(
+    "SELECT id, participant_id, total_paise, status FROM orders WHERE id = ? LIMIT 1",
+  ).bind(body.orderId).first<{ id: string; participant_id: string; total_paise: number; status: string }>();
+  if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  if (body.participantId && body.participantId !== order.participant_id) {
+    return fail("Participant does not own this order", 403, "FORBIDDEN");
+  }
+  if (order.status === "CONFIRMED" || order.status === "CANCELLED") {
+    return fail(`Payment cannot be submitted for a ${order.status} order`, 409, "INVALID_ORDER_STATUS");
+  }
+
+  const normalized = normalizeTransactionReference(body.transactionReference);
+  const duplicateOrder = await c.env.DB.prepare(
+    "SELECT id FROM orders WHERE transaction_reference_normalized = ? LIMIT 1",
+  ).bind(normalized).first<{ id: string }>();
+  const duplicateSubmission = await c.env.DB.prepare(
+    "SELECT id FROM payment_submissions WHERE transaction_reference_normalized = ? LIMIT 1",
+  ).bind(normalized).first<{ id: string }>();
+  if (duplicateOrder || duplicateSubmission) {
+    await writeAudit(c.env.DB, {
+      action: "DUPLICATE_UTR_REJECTED",
+      entityType: "payment_submission",
+      entityId: body.orderId,
+      changes: { transactionReferenceNormalized: normalized, orderId: body.orderId },
+      request: c.req.raw,
+    });
+    return fail("This UPI transaction reference has already been submitted", 409, "DUPLICATE_UTR");
+  }
+
+  const activeQr = await c.env.DB.prepare(
+    `SELECT qa.id AS account_id, qv.id AS version_id
+     FROM qr_accounts qa
+     JOIN qr_versions qv ON qv.id =
+       (SELECT qv2.id FROM qr_versions qv2 WHERE qv2.qr_account_id = qa.id AND qv2.active = 1 ORDER BY qv2.version_number DESC LIMIT 1)
+     WHERE qa.active = 1 ORDER BY qa.created_at ASC LIMIT 1`,
+  ).first<{ account_id: string; version_id: string }>();
+  if (!activeQr) return fail("No active payment QR is configured", 409, "QR_NOT_AVAILABLE");
+  if (body.qrAccountId && body.qrAccountId !== activeQr.account_id) return fail("Submitted QR account is not active", 409, "QR_CHANGED");
+  if (body.qrVersionId && body.qrVersionId !== activeQr.version_id) return fail("Submitted QR version is not active", 409, "QR_CHANGED");
+
+  const now = Date.now();
+  await releaseExpiredReservations(c.env.DB, now);
+  const reservationExpired = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS count FROM capacity_reservations
+     WHERE order_id = ? AND status = 'EXPIRED'`,
+  ).bind(order.id).first<{ count: number }>();
+  const expired = Number(reservationExpired?.count ?? 0) > 0;
+  const id = uuid();
+  const mismatch = body.amountReportedPaise !== order.total_paise;
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO payment_submissions
+         (id, order_id, participant_id, transaction_reference_raw, transaction_reference_normalized,
+          amount_expected_paise, amount_reported_paise, payment_date_time, proof_object_key,
+          qr_account_id, qr_version_id, duplicate_reference, review_status, submitted_at,
+          status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PENDING', ?, ?)`,
+      ).bind(id, order.id, order.participant_id, body.transactionReference, normalized,
+        order.total_paise, body.amountReportedPaise, Date.parse(body.paymentDateTime),
+        body.proofObjectKey ?? null, activeQr.account_id, activeQr.version_id,
+        expired ? "UNDER_REVIEW" : mismatch ? "AMOUNT_MISMATCH" : "PENDING",
+        now, now, now),
+      c.env.DB.prepare(
+        "UPDATE orders SET status = ?, updated_at = ? WHERE id = ?",
+      ).bind(expired ? "UNDER_REVIEW" : "PAYMENT_SUBMITTED", now, order.id),
+      c.env.DB.prepare(
+        `UPDATE capacity_reservations SET payment_submission_id = ?, updated_at = ?
+         WHERE order_id = ? AND status = 'RESERVED'`,
+      ).bind(id, now, order.id),
+    ]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/unique|duplicate/i.test(message)) {
+      await writeAudit(c.env.DB, {
+        action: "DUPLICATE_UTR_REJECTED",
+        entityType: "payment_submission",
+        entityId: body.orderId,
+        changes: { transactionReferenceNormalized: normalized },
+        request: c.req.raw,
+      });
+      return fail("This UPI transaction reference has already been submitted", 409, "DUPLICATE_UTR");
+    }
+    throw error;
+  }
+  await writeAudit(c.env.DB, {
+    action: "PAYMENT_SUBMITTED",
+    entityType: "payment_submission",
+    entityId: id,
+    changes: { orderId: order.id, amountReportedPaise: body.amountReportedPaise, duplicateReference: false },
+    request: c.req.raw,
+  });
+  return ok({ id, orderId: order.id, status: "PENDING", reviewStatus: expired ? "UNDER_REVIEW" : mismatch ? "AMOUNT_MISMATCH" : "PENDING", amountExpectedPaise: order.total_paise }, 201);
+}
+
+app.post("/api/public/payment-submissions", paymentSubmissionHandler);
+app.post("/api/public/payments", paymentSubmissionHandler);
+
+async function participantRegistrationHandler(c: Context<AppEnv>) {
   const body = await readJson(c.req.raw, participantCreateSchema);
   if (!body) return fail("Invalid registration payload", 422, "VALIDATION_ERROR");
 
@@ -235,11 +793,383 @@ app.post("/api/public/test-registration", async (c) => {
     request: c.req.raw,
   });
   return ok({ id, crypteraId }, 201);
-});
+}
+
+app.post("/api/public/test-registration", participantRegistrationHandler);
+app.post("/api/public/register", participantRegistrationHandler);
+app.post("/api/public/registration", participantRegistrationHandler);
 
 async function staffMiddleware(c: Context<AppEnv>, permission?: string, role?: "SUPERUSER" | "ADMIN") {
   return requireStaff(c, permission, role);
 }
+
+app.get("/api/admin/payments", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.view", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const status = c.req.query("status");
+  const search = c.req.query("search")?.trim();
+  const limit = Math.min(Number(c.req.query("limit") ?? 50), 100);
+  const offset = Math.max(Number(c.req.query("offset") ?? 0), 0);
+  let sql = `SELECT ps.id, ps.order_id, ps.participant_id, ps.transaction_reference_raw,
+                    ps.transaction_reference_normalized, ps.amount_expected_paise,
+                    ps.amount_reported_paise, ps.payment_date_time, ps.qr_account_id,
+                    ps.qr_version_id, ps.duplicate_reference, ps.review_status, ps.status,
+                    ps.submitted_at, o.order_number, o.total_paise, p.cryptera_id,
+                    p.full_name, p.normalized_email
+             FROM payment_submissions ps
+             JOIN orders o ON o.id = ps.order_id
+             JOIN participants p ON p.id = ps.participant_id
+             WHERE 1 = 1`;
+  const values: unknown[] = [];
+  if (status) {
+    sql += " AND ps.status = ?";
+    values.push(status);
+  }
+  if (search) {
+    sql += " AND (ps.transaction_reference_normalized LIKE ? OR p.cryptera_id LIKE ? OR p.normalized_email LIKE ?)";
+    values.push(`%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  sql += " ORDER BY ps.submitted_at DESC LIMIT ? OFFSET ?";
+  values.push(limit, offset);
+  const result = await c.env.DB.prepare(sql).bind(...values).all();
+  return ok({ payments: result.results, limit, offset });
+});
+
+app.post("/api/admin/payments/:id/claim", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.review", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const id = c.req.param("id");
+  const submission = await c.env.DB.prepare(
+    "SELECT id, status FROM payment_submissions WHERE id = ? LIMIT 1",
+  ).bind(id).first<{ id: string; status: string }>();
+  if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  const now = Date.now();
+  const existing = await c.env.DB.prepare(
+    "SELECT claimed_by, expires_at, status FROM payment_review_claims WHERE payment_submission_id = ? LIMIT 1",
+  ).bind(id).first<{ claimed_by: string; expires_at: number; status: string }>();
+  if (existing && existing.status === "ACTIVE" && existing.expires_at > now && existing.claimed_by !== authorized.userId) {
+    return fail("This payment is currently being reviewed by another admin", 409, "CLAIM_CONFLICT");
+  }
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO payment_review_claims
+       (id, payment_submission_id, claimed_by, claimed_at, expires_at, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+       ON CONFLICT(payment_submission_id) DO UPDATE SET claimed_by = excluded.claimed_by,
+       claimed_at = excluded.claimed_at, expires_at = excluded.expires_at, status = 'ACTIVE',
+       released_at = NULL, updated_at = excluded.updated_at`,
+    ).bind(uuid(), id, authorized.userId, now, now + 15 * 60 * 1000, now, now),
+    c.env.DB.prepare(
+      "UPDATE payment_submissions SET review_status = 'CLAIMED', updated_at = ? WHERE id = ?",
+    ).bind(now, id),
+  ]);
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "PAYMENT_REVIEW_CLAIMED",
+    entityType: "payment_submission",
+    entityId: id,
+    request: c.req.raw,
+  });
+  return ok({ claimedBy: authorized.userId, expiresAt: new Date(now + 15 * 60 * 1000).toISOString() });
+});
+
+app.post("/api/admin/payments/:id/release", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.review", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const id = c.req.param("id");
+  const now = Date.now();
+  const claim = await c.env.DB.prepare(
+    "SELECT claimed_by FROM payment_review_claims WHERE payment_submission_id = ? LIMIT 1",
+  ).bind(id).first<{ claimed_by: string }>();
+  if (!claim) return fail("No active review claim", 404, "CLAIM_NOT_FOUND");
+  if (authorized.role !== "SUPERUSER" && claim.claimed_by !== authorized.userId) {
+    return fail("Only the claiming admin or Superuser can release this claim", 403, "FORBIDDEN");
+  }
+  await c.env.DB.prepare(
+    "UPDATE payment_review_claims SET status = 'RELEASED', released_at = ?, updated_at = ? WHERE payment_submission_id = ?",
+  ).bind(now, now, id).run();
+  await c.env.DB.prepare(
+    "UPDATE payment_submissions SET review_status = 'PENDING', updated_at = ? WHERE id = ?",
+  ).bind(now, id).run();
+  return ok({ released: true });
+});
+
+app.post("/api/admin/payments/:id/reject", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.review", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const body = await readJson(c.req.raw, z.object({ note: z.string().trim().min(1).max(2000) }));
+  if (!body) return fail("A rejection reason is required", 422, "VALIDATION_ERROR");
+  const id = c.req.param("id");
+  const submission = await c.env.DB.prepare(
+    "SELECT id, order_id, status, review_status FROM payment_submissions WHERE id = ? LIMIT 1",
+  ).bind(id).first<{ id: string; order_id: string; status: string; review_status: string }>();
+  if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  if (submission.status === "VERIFIED") return fail("A verified payment cannot be rejected", 409, "ALREADY_VERIFIED");
+  const now = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO payment_reviews
+       (id, payment_submission_id, reviewer_id, decision, note, amount_received_paise,
+        verification_result, verification_password_verified, reviewed_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'REJECTED', ?, NULL, 'REJECTED', 0, ?, ?, ?)`,
+    ).bind(uuid(), id, authorized.userId, body.note, now, now, now),
+    c.env.DB.prepare(
+      "UPDATE payment_submissions SET status = 'REJECTED', review_status = 'REJECTED', updated_at = ? WHERE id = ?",
+    ).bind(now, id),
+    c.env.DB.prepare(
+      "UPDATE orders SET status = 'REJECTED', updated_at = ? WHERE id = ?",
+    ).bind(now, submission.order_id),
+  ]);
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "PAYMENT_REJECTED",
+    entityType: "payment_submission",
+    entityId: id,
+    changes: { note: body.note },
+    request: c.req.raw,
+  });
+  return ok({ rejected: true });
+});
+
+app.post("/api/admin/payments/:id/verify", async (c) => {
+  const authorized = await staffMiddleware(c, "payments.verify", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const body = await readJson(c.req.raw, z.object({
+    verificationPassword: z.string().min(12).max(200),
+    amountReceivedPaise: z.number().int().nonnegative(),
+    notes: z.string().trim().max(2000).optional(),
+  }));
+  if (!body) return fail("Invalid payment verification payload", 422, "VALIDATION_ERROR");
+  const id = c.req.param("id");
+  const submission = await c.env.DB.prepare(
+    `SELECT ps.id, ps.order_id, ps.participant_id, ps.status, ps.review_status,
+            ps.amount_expected_paise, ps.amount_reported_paise, ps.duplicate_reference
+     FROM payment_submissions ps WHERE ps.id = ? LIMIT 1`,
+  ).bind(id).first<{ id: string; order_id: string; participant_id: string; status: string; review_status: string; amount_expected_paise: number; amount_reported_paise: number; duplicate_reference: number }>();
+  if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  if (submission.status === "VERIFIED") return ok({ verified: true, idempotent: true });
+  if (submission.status === "REJECTED" || submission.status === "DUPLICATE" || submission.duplicate_reference === 1) {
+    return fail("Duplicate or rejected submissions cannot be verified", 409, "PAYMENT_NOT_VERIFIABLE");
+  }
+
+  const security = await c.env.DB.prepare(
+    "SELECT password_hash, max_incorrect_attempts, lockout_seconds FROM payment_verification_security_settings WHERE id = 'payment-verification-main' LIMIT 1",
+  ).first<{ password_hash: string; max_incorrect_attempts: number; lockout_seconds: number }>();
+  if (!security) return fail("Payment verification password is not configured", 503, "PASSWORD_NOT_CONFIGURED");
+  const now = Date.now();
+  const failedAttempts = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM payment_verification_attempts WHERE staff_id = ? AND success = 0 AND attempted_at > ?",
+  ).bind(authorized.userId, now - security.lockout_seconds * 1000).first<{ count: number }>();
+  if (Number(failedAttempts?.count ?? 0) >= security.max_incorrect_attempts) {
+    return fail("Too many incorrect verification attempts; try again later", 429, "VERIFICATION_LOCKED");
+  }
+  const passwordMatches = await pbkdf2Verify(body.verificationPassword, security.password_hash);
+  await c.env.DB.prepare(
+    `INSERT INTO payment_verification_attempts
+     (id, staff_id, payment_submission_id, success, attempted_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).bind(uuid(), authorized.userId, id, passwordMatches ? 1 : 0, now).run();
+  if (!passwordMatches) {
+    await writeAudit(c.env.DB, {
+      actorId: authorized.userId,
+      action: "PAYMENT_VERIFICATION_PASSWORD_FAILED",
+      entityType: "payment_submission",
+      entityId: id,
+      request: c.req.raw,
+    });
+    return fail("Verification password is incorrect", 401, "INVALID_VERIFICATION_PASSWORD");
+  }
+
+  if (body.amountReceivedPaise !== submission.amount_expected_paise) {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE payment_submissions SET review_status = 'AMOUNT_MISMATCH', status = 'PENDING', updated_at = ? WHERE id = ?",
+      ).bind(now, id),
+      c.env.DB.prepare(
+        `INSERT INTO payment_reviews
+         (id, payment_submission_id, reviewer_id, decision, note, amount_received_paise,
+          verification_result, verification_password_verified, reviewed_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'AMOUNT_MISMATCH', ?, ?, 'AMOUNT_MISMATCH', 1, ?, ?, ?)`,
+      ).bind(uuid(), id, authorized.userId, body.notes ?? "Amount differs from order total",
+        body.amountReceivedPaise, now, now, now),
+    ]);
+    await writeAudit(c.env.DB, {
+      actorId: authorized.userId,
+      action: "PAYMENT_AMOUNT_MISMATCH",
+      entityType: "payment_submission",
+      entityId: id,
+      changes: { amountExpectedPaise: submission.amount_expected_paise, amountReceivedPaise: body.amountReceivedPaise },
+      request: c.req.raw,
+    });
+    return ok({ verified: false, status: "AMOUNT_MISMATCH" }, 409);
+  }
+
+  await releaseExpiredReservations(c.env.DB, now);
+  const expiredReservation = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM capacity_reservations WHERE order_id = ? AND status = 'EXPIRED'",
+  ).bind(submission.order_id).first<{ count: number }>();
+  if (Number(expiredReservation?.count ?? 0) > 0) {
+    await c.env.DB.prepare(
+      "UPDATE payment_submissions SET review_status = 'UNDER_REVIEW', status = 'UNDER_REVIEW', updated_at = ? WHERE id = ?",
+    ).bind(now, id).run();
+    await c.env.DB.prepare(
+      "UPDATE orders SET status = 'UNDER_REVIEW', updated_at = ? WHERE id = ?",
+    ).bind(now, submission.order_id).run();
+    return fail("The reservation expired; this payment requires manual review", 409, "RESERVATION_EXPIRED");
+  }
+
+  const entitlements = await c.env.DB.prepare(
+    "SELECT event_id FROM order_item_entitlements WHERE order_id = ?",
+  ).bind(submission.order_id).all<{ event_id: string }>();
+  for (const entitlement of entitlements.results) {
+    const event = await c.env.DB.prepare(
+      "SELECT capacity_limit, capacity_unlimited FROM events WHERE id = ? LIMIT 1",
+    ).bind(entitlement.event_id).first<{ capacity_limit: number | null; capacity_unlimited: number }>();
+    if (event && !event.capacity_unlimited && event.capacity_limit !== null) {
+      const used = await c.env.DB.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM registrations WHERE event_id = ? AND status = 'CONFIRMED') +
+           (SELECT COUNT(*) FROM capacity_reservations WHERE event_id = ? AND status = 'RESERVED' AND expires_at > ?) AS count`,
+      ).bind(entitlement.event_id, entitlement.event_id, now).first<{ count: number }>();
+      if (Number(used?.count ?? 0) > event.capacity_limit) {
+        await c.env.DB.prepare(
+          "UPDATE payment_submissions SET review_status = 'UNDER_REVIEW', status = 'UNDER_REVIEW', updated_at = ? WHERE id = ?",
+        ).bind(now, id).run();
+        await c.env.DB.prepare(
+          "UPDATE orders SET status = 'UNDER_REVIEW', updated_at = ? WHERE id = ?",
+        ).bind(now, submission.order_id).run();
+        return fail("Event capacity is no longer available; this payment requires manual review", 409, "CAPACITY_UNAVAILABLE");
+      }
+    }
+  }
+
+  const statements: Array<D1PreparedStatement> = [
+    c.env.DB.prepare(
+      `INSERT INTO payment_reviews
+       (id, payment_submission_id, reviewer_id, decision, note, amount_received_paise,
+        verification_result, verification_password_verified, exception_reason, reviewed_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'VERIFIED', ?, ?, 'VERIFIED', 1, ?, ?, ?, ?)`,
+    ).bind(uuid(), id, authorized.userId, body.notes ?? null, body.amountReceivedPaise,
+      authorized.role === "SUPERUSER" ? null : null, now, now, now),
+    c.env.DB.prepare(
+      "UPDATE payment_submissions SET status = 'VERIFIED', review_status = 'VERIFIED', updated_at = ? WHERE id = ?",
+    ).bind(now, id),
+    c.env.DB.prepare(
+      "UPDATE orders SET status = 'CONFIRMED', updated_at = ? WHERE id = ?",
+    ).bind(now, submission.order_id),
+    c.env.DB.prepare(
+      "UPDATE order_item_entitlements SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE order_id = ?",
+    ).bind(now, now, submission.order_id),
+    c.env.DB.prepare(
+      "UPDATE capacity_reservations SET status = 'CONFIRMED', updated_at = ? WHERE order_id = ? AND status = 'RESERVED'",
+    ).bind(now, submission.order_id),
+  ];
+  for (const entitlement of entitlements.results) {
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO registrations
+       (id, participant_id, order_id, event_id, status, entitlement_id, confirmed_at,
+        registration_snapshot_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'CONFIRMED', NULL, ?, '{}', ?, ?)
+       ON CONFLICT(participant_id, event_id) DO UPDATE SET status = 'CONFIRMED',
+       confirmed_at = COALESCE(confirmed_at, excluded.confirmed_at),
+       updated_at = excluded.updated_at`,
+    ).bind(uuid(), submission.participant_id, submission.order_id, entitlement.event_id, now, now, now));
+  }
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "PAYMENT_VERIFIED",
+    entityType: "payment_submission",
+    entityId: id,
+    changes: { amountReceivedPaise: body.amountReceivedPaise, orderId: submission.order_id },
+    request: c.req.raw,
+  });
+  return ok({ verified: true, orderId: submission.order_id, registrationActivated: true });
+});
+
+app.get("/api/admin/email-responses", async (c) => {
+  const authorized = await staffMiddleware(c, "email.responses.view", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const status = c.req.query("status");
+  let sql = `SELECT p.id, p.cryptera_id, p.full_name, p.normalized_email,
+                    COALESCE(er.status, 'NOT_SENT') AS response_status,
+                    er.sent_at, er.sent_by, er.last_export_at
+             FROM participants p
+             LEFT JOIN email_response_states er ON er.participant_id = p.id
+             WHERE 1 = 1`;
+  const values: unknown[] = [];
+  if (status) { sql += " AND COALESCE(er.status, 'NOT_SENT') = ?"; values.push(status); }
+  sql += " ORDER BY p.created_at DESC LIMIT 100";
+  const result = await c.env.DB.prepare(sql).bind(...values).all();
+  return ok({ participants: result.results });
+});
+
+app.get("/api/admin/email-responses/export", async (c) => {
+  const authorized = await staffMiddleware(c, "email.responses.manage", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const status = c.req.query("status") ?? "NOT_SENT";
+  const result = await c.env.DB.prepare(
+    `SELECT p.cryptera_id, p.full_name, p.normalized_email
+     FROM participants p
+     LEFT JOIN email_response_states er ON er.participant_id = p.id
+     WHERE COALESCE(er.status, 'NOT_SENT') = ?
+     ORDER BY p.created_at DESC LIMIT 1000`,
+  ).bind(status).all();
+  const rows = result.results as Array<Record<string, unknown>>;
+  const csv = [
+    '"crypteraId","fullName","email"',
+    ...rows.map((row) => [
+      neutralizeCsvFormula(row.cryptera_id),
+      neutralizeCsvFormula(row.full_name),
+      neutralizeCsvFormula(row.normalized_email),
+    ].join(",")),
+  ].join("\n");
+  await c.env.DB.prepare(
+    `INSERT INTO export_logs
+     (id, requested_by, export_type, filters_json, row_count, object_key, created_at)
+     VALUES (?, ?, 'EMAIL_RESPONSE_CSV', ?, ?, NULL, ?)`,
+  ).bind(uuid(), authorized.userId, JSON.stringify({ status }), rows.length, Date.now()).run();
+  return new Response(csv, {
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="cryptera-email-responses.csv"',
+    },
+  });
+});
+
+app.post("/api/admin/email-responses/mark-sent", async (c) => {
+  const authorized = await staffMiddleware(c, "email.responses.manage", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const body = await readJson(c.req.raw, z.object({
+    participantIds: z.array(z.string().uuid()).min(1).max(100),
+  }));
+  if (!body) return fail("Invalid participant selection", 422, "VALIDATION_ERROR");
+  const now = Date.now();
+  const statements: Array<D1PreparedStatement> = [];
+  for (const participantId of [...new Set(body.participantIds)]) {
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO email_response_states
+       (id, participant_id, status, sent_at, sent_by, created_at, updated_at)
+       VALUES (?, ?, 'SENT', ?, ?, ?, ?)
+       ON CONFLICT(participant_id) DO UPDATE SET status = 'SENT', sent_at = excluded.sent_at,
+       sent_by = excluded.sent_by, updated_at = excluded.updated_at`,
+    ).bind(uuid(), participantId, now, authorized.userId, now, now));
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO email_response_logs
+       (id, participant_id, batch_id, action, previous_status, next_status, actor_id, note, created_at)
+       VALUES (?, ?, NULL, 'MARK_SENT', 'NOT_SENT', 'SENT', ?, NULL, ?)`,
+    ).bind(uuid(), participantId, authorized.userId, now));
+  }
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "EMAIL_RESPONSES_MARKED_SENT",
+    entityType: "participant",
+    changes: { participantIds: body.participantIds },
+    request: c.req.raw,
+  });
+  return ok({ markedSentCount: body.participantIds.length });
+});
 
 app.get("/api/admin/dashboard", async (c) => {
   const authorized = await staffMiddleware(c, "admin.dashboard", "ADMIN");
@@ -338,7 +1268,32 @@ app.get("/api/admin/participants/:id", async (c) => {
     .bind(c.req.param("id"))
     .first();
   if (!participant) return fail("Participant not found", 404, "NOT_FOUND");
-  return ok(participant);
+  const participantId = c.req.param("id");
+  const [orders, entitlements, payments, response] = await Promise.all([
+    c.env.DB.prepare(
+      "SELECT id, order_number, status, subtotal_paise, discount_paise, total_paise, price_snapshot_json, created_at FROM orders WHERE participant_id = ? ORDER BY created_at DESC",
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
+      `SELECT oe.id, oe.order_id, oe.event_id, oe.status, oe.confirmed_at, e.name AS event_name
+       FROM order_item_entitlements oe JOIN events e ON e.id = oe.event_id
+       WHERE oe.participant_id = ? ORDER BY oe.created_at DESC`,
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
+      `SELECT ps.id, ps.order_id, ps.transaction_reference_normalized, ps.amount_expected_paise,
+              ps.amount_reported_paise, ps.status, ps.review_status, ps.submitted_at
+       FROM payment_submissions ps WHERE ps.participant_id = ? ORDER BY ps.submitted_at DESC`,
+    ).bind(participantId).all(),
+    c.env.DB.prepare(
+      "SELECT status, sent_at, sent_by, last_export_at, last_export_by, updated_at FROM email_response_states WHERE participant_id = ? LIMIT 1",
+    ).bind(participantId).first(),
+  ]);
+  return ok({
+    participant,
+    orders: orders.results,
+    entitlements: entitlements.results,
+    paymentSubmissions: payments.results,
+    emailResponse: response ?? { status: "NOT_SENT" },
+  });
 });
 
 app.get("/api/admin/events", async (c) => {

@@ -416,6 +416,33 @@ export const auditLogs = sqliteTable("audit_logs", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+export const participantEmailVerifications = sqliteTable("participant_email_verifications", {
+  id: text("id").primaryKey(),
+  emailNormalized: text("email_normalized").notNull(),
+  codeHash: text("code_hash").notNull(),
+  purpose: text("purpose").notNull(),
+  participantId: text("participant_id").references(() => participants.id),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  verifiedAt: integer("verified_at", { mode: "timestamp_ms" }),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const participantAccessTokens = sqliteTable("participant_access_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  participantId: text("participant_id").notNull().references(() => participants.id, { onDelete: "cascade" }),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const paymentVerificationAttempts = sqliteTable("payment_verification_attempts", {
+  id: text("id").primaryKey(),
+  staffId: text("staff_id").notNull().references(() => user.id),
+  paymentSubmissionId: text("payment_submission_id").references(() => paymentSubmissions.id),
+  success: integer("success", { mode: "boolean" }).notNull().default(false),
+  attemptedAt: integer("attempted_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export const exportLogs = sqliteTable("export_logs", {
   id: text("id").primaryKey(),
   requestedBy: text("requested_by").notNull().references(() => user.id),
