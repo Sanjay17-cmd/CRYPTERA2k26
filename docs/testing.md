@@ -33,5 +33,7 @@ Vitest coverage includes:
 - Audit record creation
 - Selected-field CSV export
 - CSV formula neutralization
+- Phase 2 database indexes and atomic capacity trigger
+- Duplicate UTR detection across orders and payment submissions
 
 Tests should be rerun after every API or schema change. Do not claim a feature is working unless its relevant test has passed.
