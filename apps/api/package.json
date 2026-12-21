@@ -1,0 +1,30 @@
+{
+  "name": "@cryptera/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate:local": "wrangler d1 migrations apply cryptera-db --local",
+    "db:migrate:staging": "wrangler d1 migrations apply cryptera-db --env staging",
+    "db:seed": "wrangler d1 execute cryptera-db --local --file=./seeds/seed.sql",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.31",
+    "@cryptera/contracts": "*",
+    "better-auth": "1.7.31",
+    "drizzle-orm": "0.45.4",
+    "hono": "5.0.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251230.0",
+    "drizzle-kit": "0.31.11",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.56.0"
+  }
+}

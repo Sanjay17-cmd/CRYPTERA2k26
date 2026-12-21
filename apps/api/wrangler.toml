@@ -1,0 +1,42 @@
+name = "cryptera-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[dev]
+port = 8787
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cryptera-db"
+database_id = "replace-with-local-d1-id"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "QR_BUCKET"
+bucket_name = "cryptera-qr-local"
+
+[env.staging]
+name = "cryptera-api-staging"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "cryptera-db-staging"
+database_id = "replace-before-deployment"
+migrations_dir = "migrations"
+
+[[env.staging.r2_buckets]]
+binding = "QR_BUCKET"
+bucket_name = "cryptera-qr-staging"
+
+[env.production]
+name = "cryptera-api-production"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "cryptera-db-production"
+database_id = "replace-before-deployment"
+migrations_dir = "migrations"
+
+[[env.production.r2_buckets]]
+binding = "QR_BUCKET"
+bucket_name = "cryptera-qr-production"
