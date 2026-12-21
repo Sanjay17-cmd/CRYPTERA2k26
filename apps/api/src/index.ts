@@ -26,6 +26,7 @@ type Variables = {
 type AppEnv = { Bindings: Bindings; Variables: Variables };
 
 const app = new Hono<AppEnv>();
+const participantRateLimits = new Map<string, { count: number; resetAt: number }>();
 
 function ok<T>(data: T, status = 200) {
   return Response.json({ ok: true, data }, { status });
@@ -59,6 +60,12 @@ app.use("*", async (c, next) => {
   const origins = env.CORS_ORIGINS
     ? env.CORS_ORIGINS.split(",").map((value) => value.trim()).filter(Boolean)
     : ["http://localhost:3000"];
+  if (["POST", "PATCH", "DELETE"].includes(c.req.method)) {
+    const origin = c.req.header("Origin");
+    if (origin && !origins.includes(origin)) {
+      return fail("Cross-origin request rejected", 403, "CORS_REJECTED");
+    }
+  }
   return cors({
     origin: origins,
     credentials: true,
@@ -95,6 +102,19 @@ async function requireStaff(
   return staff;
 }
 
+async function requireActivePaymentClaim(c: Context<AppEnv>, staff: StaffContext, submissionId: string): Promise<Response | null> {
+  const claim = await c.env.DB.prepare(
+    "SELECT claimed_by, expires_at, status FROM payment_review_claims WHERE payment_submission_id = ? LIMIT 1",
+  ).bind(submissionId).first<{ claimed_by: string; expires_at: number; status: string }>();
+  if (!claim || claim.status !== "ACTIVE" || claim.expires_at <= Date.now()) {
+    return fail("An active payment review claim is required", 409, "CLAIM_REQUIRED");
+  }
+  if (staff.role !== "SUPERUSER" && claim.claimed_by !== staff.userId) {
+    return fail("Only the claiming admin or Superuser may review this payment", 403, "FORBIDDEN");
+  }
+  return null;
+}
+
 app.get("/api/health", (c) => ok({ status: "ok", timestamp: new Date().toISOString() }));
 
 app.get("/api/public/registration-settings", async (c) => {
@@ -118,6 +138,7 @@ app.get("/api/public/registration-settings", async (c) => {
     maintenanceMode: Boolean((row as { maintenance_mode: number }).maintenance_mode),
     timezone: (row as { timezone: string }).timezone,
     closedMessage: (row as { closed_message: string | null }).closed_message,
+    activeFormVersionId: (row as { active_form_version_id: string | null }).active_form_version_id,
   });
 });
 
@@ -159,19 +180,43 @@ async function getParticipantByAccessToken(db: D1Database, token: string) {
   return row;
 }
 
+function getBearerOrCookieToken(c: Context<AppEnv>): string | null {
+  const bearer = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "").trim();
+  if (bearer) return bearer;
+  const cookie = c.req.header("Cookie") ?? "";
+  const match = cookie.split(";").map((value) => value.trim()).find((value) => value.startsWith("cryptera_participant="));
+  return match ? decodeURIComponent(match.slice("cryptera_participant=".length)) : null;
+}
+
+async function requireParticipant(c: Context<AppEnv>): Promise<Record<string, unknown> | Response> {
+  const token = getBearerOrCookieToken(c);
+  if (!token) return fail("Participant access token required", 401, "UNAUTHENTICATED");
+  const participant = await getParticipantByAccessToken(c.env.DB, token);
+  if (!participant) return fail("Participant session is invalid or expired", 401, "UNAUTHENTICATED");
+  return participant;
+}
+
+function setParticipantCookie(c: Context<AppEnv>, token: string) {
+  const secure = c.env.ENVIRONMENT === "production" ? "; Secure" : "";
+  c.header("Set-Cookie", `cryptera_participant=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${secure}`, { append: false });
+}
+
 app.get("/api/public/events", async (c) => {
   const category = c.req.query("category")?.trim();
   const search = c.req.query("search")?.trim();
   let sql = `SELECT e.id, e.name, e.slug, c.name AS category, c.slug AS category_slug,
                     e.description, e.rules, e.venue, e.event_date, e.start_time, e.end_time,
                     e.registration_status, e.archived, e.capacity_limit, e.capacity_unlimited,
-                    pv.price_paise
+                    pv.price_paise,
+                    (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'CONFIRMED') AS confirmed_seats,
+                    (SELECT COUNT(*) FROM capacity_reservations cr WHERE cr.event_id = e.id AND cr.status = 'RESERVED' AND cr.expires_at > ? ) AS reserved_seats
              FROM events e
              JOIN event_categories c ON c.id = e.category_id
              LEFT JOIN event_price_versions pv ON pv.id =
                (SELECT pv2.id FROM event_price_versions pv2 WHERE pv2.event_id = e.id ORDER BY pv2.version_number DESC LIMIT 1)
              WHERE e.archived = 0`;
-  const values: unknown[] = [];
+  const now = Date.now();
+  const values: unknown[] = [now];
   if (category) {
     sql += " AND (c.slug = ? OR c.name = ?)";
     values.push(category, category);
@@ -190,13 +235,15 @@ app.get("/api/public/events/:id", async (c) => {
     `SELECT e.id, e.name, e.slug, c.name AS category, c.slug AS category_slug,
             e.description, e.rules, e.venue, e.event_date, e.start_time, e.end_time,
             e.registration_status, e.archived, e.capacity_limit, e.capacity_unlimited,
-            pv.price_paise
+            pv.price_paise,
+            (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'CONFIRMED') AS confirmed_seats,
+            (SELECT COUNT(*) FROM capacity_reservations cr WHERE cr.event_id = e.id AND cr.status = 'RESERVED' AND cr.expires_at > ?) AS reserved_seats
      FROM events e
      JOIN event_categories c ON c.id = e.category_id
      LEFT JOIN event_price_versions pv ON pv.id =
        (SELECT pv2.id FROM event_price_versions pv2 WHERE pv2.event_id = e.id ORDER BY pv2.version_number DESC LIMIT 1)
      WHERE e.id = ? AND e.archived = 0 LIMIT 1`,
-  ).bind(c.req.param("id")).first();
+  ).bind(Date.now(), c.req.param("id")).first();
   if (!result) return fail("Event not found", 404, "NOT_FOUND");
   return ok(result);
 });
@@ -211,7 +258,18 @@ app.get("/api/public/packages", async (c) => {
      WHERE p.active = 1
      ORDER BY p.created_at DESC`,
   ).all();
-  return ok({ packages: result.results });
+  const packages = [];
+  for (const row of result.results as Array<Record<string, unknown>>) {
+    const items = await c.env.DB.prepare(
+      `SELECT e.id, e.name, e.slug
+       FROM package_versions pv
+       JOIN package_version_items pvi ON pvi.package_version_id = pv.id
+       JOIN events e ON e.id = pvi.event_id
+       WHERE pv.id = ?`,
+    ).bind(row.version_id).all();
+    packages.push({ ...row, eventIds: items.results.map((item) => (item as { id: string }).id), events: items.results });
+  }
+  return ok({ packages });
 });
 
 app.get("/api/public/packages/:id", async (c) => {
@@ -304,16 +362,86 @@ app.post("/api/public/email-verification/verify", async (c) => {
       `INSERT INTO participant_access_tokens (token_hash, participant_id, expires_at, created_at)
        VALUES (?, ?, ?, ?)`,
     ).bind(await sha256Hex(accessToken), participantId, now + 24 * 60 * 60 * 1000, now).run();
+    setParticipantCookie(c, accessToken);
   }
   return ok({ verified: true, participantId, ...(accessToken ? { accessToken } : {}) });
 });
 
+app.post("/api/public/participant-access", async (c) => {
+  const body = await readJson(c.req.raw, z.object({
+    email: z.email().transform((value) => value.trim().toLowerCase()),
+  }));
+  if (!body) return fail("A valid email address is required", 422, "VALIDATION_ERROR");
+  const now = Date.now();
+  const key = `access:${body.email}`;
+  const limit = participantRateLimits.get(key);
+  if (limit && limit.resetAt > now && limit.count >= 5) {
+    return fail("Too many access requests; try again later", 429, "RATE_LIMITED");
+  }
+  participantRateLimits.set(key, limit && limit.resetAt > now
+    ? { count: limit.count + 1, resetAt: limit.resetAt }
+    : { count: 1, resetAt: now + 15 * 60 * 1000 });
+  const participant = await c.env.DB.prepare(
+    "SELECT id, cryptera_id, full_name, normalized_email FROM participants WHERE normalized_email = ? LIMIT 1",
+  ).bind(body.email).first<{ id: string; cryptera_id: string; full_name: string; normalized_email: string }>();
+  if (!participant) return fail("No participant is registered with this email", 404, "PARTICIPANT_NOT_FOUND");
+
+  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+  const verificationId = uuid();
+  await c.env.DB.prepare(
+    `INSERT INTO participant_email_verifications
+     (id, email_normalized, code_hash, purpose, participant_id, attempt_count, expires_at, created_at)
+     VALUES (?, ?, ?, 'ACCESS', ?, 0, ?, ?)`,
+  ).bind(verificationId, body.email, await sha256Hex(code), participant.id, now + 10 * 60 * 1000, now).run();
+  return ok({
+    verificationId,
+    expiresInSeconds: 600,
+    ...(c.env.ENVIRONMENT === "development" ? { devCode: code } : {}),
+  }, 202);
+});
+
 app.get("/api/public/participant/me", async (c) => {
-  const token = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "") ?? c.req.query("accessToken");
-  if (!token) return fail("Participant access token required", 401, "UNAUTHENTICATED");
-  const participant = await getParticipantByAccessToken(c.env.DB, token);
-  if (!participant) return fail("Participant session is invalid or expired", 401, "UNAUTHENTICATED");
-  return ok(participant);
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
+  return ok({
+    id: participant.id,
+    crypteraId: participant.cryptera_id,
+    fullName: participant.full_name,
+    email: participant.normalized_email,
+  });
+});
+
+app.get("/api/public/participant/history", async (c) => {
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
+  const participantId = String(participant.id);
+  const orders = await c.env.DB.prepare(
+    `SELECT id, order_number, status, subtotal_paise, discount_paise, total_paise,
+            currency, created_at, updated_at
+     FROM orders WHERE participant_id = ? ORDER BY created_at DESC LIMIT 100`,
+  ).bind(participantId).all();
+  const registrations = await c.env.DB.prepare(
+    `SELECT r.id, r.status, r.confirmed_at, r.created_at,
+            e.id AS event_id, e.name AS event_name, e.slug AS event_slug
+     FROM registrations r JOIN events e ON e.id = r.event_id
+     WHERE r.participant_id = ? ORDER BY r.created_at DESC LIMIT 100`,
+  ).bind(participantId).all();
+  const payments = await c.env.DB.prepare(
+    `SELECT ps.id, ps.order_id, ps.review_status, ps.status, ps.amount_expected_paise,
+            ps.amount_reported_paise, ps.submitted_at, ps.updated_at
+     FROM payment_submissions ps WHERE ps.participant_id = ? ORDER BY ps.submitted_at DESC LIMIT 100`,
+  ).bind(participantId).all();
+  return ok({
+    participant: {
+      id: participant.id,
+      crypteraId: participant.cryptera_id,
+      fullName: participant.full_name,
+      email: participant.normalized_email,
+    },
+    orders: orders.results,
+    registrations: registrations.results,
+    payments: payments.results,
+  });
 });
 
 app.get("/api/public/registration-form", async (c) => {
@@ -335,6 +463,7 @@ app.get("/api/public/registration-form", async (c) => {
     .bind(control.active_form_version_id)
     .all();
   return ok({
+    formVersionId: control.active_form_version_id,
     fields: fields.results.map((field) => {
       const f = field as Record<string, unknown>;
       return {
@@ -355,12 +484,28 @@ app.get("/api/public/registration-form", async (c) => {
 
 const orderSelectionSchema = z.object({
   participantId: z.string().uuid(),
-  eventIds: z.array(z.string().uuid()).default([]),
-  packageIds: z.array(z.string().uuid()).default([]),
+  eventIds: z.array(z.string().uuid()).optional(),
+  packageIds: z.array(z.string().uuid()).optional(),
+  items: z.array(z.discriminatedUnion("itemType", [
+    z.object({ itemType: z.literal("EVENT"), eventId: z.string().uuid() }),
+    z.object({ itemType: z.literal("PACKAGE"), packageId: z.string().uuid() }),
+  ])).min(1).max(100).optional(),
   idempotencyKey: z.string().trim().min(1).max(200).optional(),
-});
+}).transform((body) => ({
+  participantId: body.participantId,
+  idempotencyKey: body.idempotencyKey,
+  eventIds: body.items
+    ? body.items.filter((item) => item.itemType === "EVENT").map((item) => item.eventId)
+    : body.eventIds ?? [],
+  packageIds: body.items
+    ? body.items.filter((item) => item.itemType === "PACKAGE").map((item) => item.packageId)
+    : body.packageIds ?? [],
+}));
 
 async function calculateOrderSelection(db: D1Database, body: z.infer<typeof orderSelectionSchema>) {
+  if (body.eventIds.length + body.packageIds.length === 0) {
+    throw { status: 422, code: "EMPTY_SELECTION", message: "Select at least one event or package" };
+  }
   const participant = await db.prepare(
     "SELECT id FROM participants WHERE id = ? LIMIT 1",
   ).bind(body.participantId).first<{ id: string }>();
@@ -425,6 +570,11 @@ async function calculateOrderSelection(db: D1Database, body: z.infer<typeof orde
 async function publicOrderHandler(c: Context<AppEnv>) {
   const body = await readJson(c.req.raw, orderSelectionSchema);
   if (!body) return fail("Invalid order payload", 422, "VALIDATION_ERROR");
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
+  if (String(participant.id) !== body.participantId) {
+    return fail("Participant does not own this order request", 403, "FORBIDDEN");
+  }
   const control = await c.env.DB.prepare(
     "SELECT registration_enabled, opens_at, closes_at, emergency_closed, maintenance_mode FROM registration_control WHERE id = 'registration-control-main' LIMIT 1",
   ).first<{ registration_enabled: number; opens_at: number | null; closes_at: number | null; emergency_closed: number; maintenance_mode: number }>();
@@ -572,6 +722,11 @@ app.post("/api/public/checkout/preview", async (c) => publicOrderHandlerPreview(
 async function publicOrderHandlerPreview(c: Context<AppEnv>) {
   const body = await readJson(c.req.raw, orderSelectionSchema);
   if (!body) return fail("Invalid order payload", 422, "VALIDATION_ERROR");
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
+  if (String(participant.id) !== body.participantId) {
+    return fail("Participant does not own this order request", 403, "FORBIDDEN");
+  }
   try {
     const calculated = await calculateOrderSelection(c.env.DB, body);
     return ok({ subtotalPaise: calculated.subtotalPaise, discountPaise: calculated.discountPaise, totalPaise: calculated.totalPaise, items: calculated.items });
@@ -586,10 +741,15 @@ app.post("/api/public/orders", async (c) => publicOrderHandler(c));
 app.post("/api/public/checkout", async (c) => publicOrderHandler(c));
 
 app.get("/api/public/orders/:id", async (c) => {
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
   const order = await c.env.DB.prepare(
     "SELECT * FROM orders WHERE id = ? LIMIT 1",
   ).bind(c.req.param("id")).first();
   if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  if (String((order as { participant_id: string }).participant_id) !== String(participant.id)) {
+    return fail("Participant does not own this order", 403, "FORBIDDEN");
+  }
   const items = await c.env.DB.prepare(
     "SELECT * FROM order_items WHERE order_id = ?",
   ).bind(c.req.param("id")).all();
@@ -607,7 +767,51 @@ app.get("/api/public/active-qr", async (c) => {
      ORDER BY qa.created_at ASC LIMIT 1`,
   ).first();
   if (!account) return ok({ qr: null });
-  return ok({ qr: account });
+  const qr = account as Record<string, unknown>;
+  return ok({
+    qr,
+    qrAccount: { id: qr.id, accountId: qr.account_id, displayLabel: qr.display_label, upiId: qr.upi_id, accountHolderLabel: qr.account_holder_label },
+    activeVersion: { id: qr.version_id, versionNumber: qr.version_number, imageUrl: `/api/public/qr/${String(qr.version_id)}` },
+  });
+});
+
+app.get("/api/public/qr/:versionId", async (c) => {
+  const row = await c.env.DB.prepare(
+    `SELECT qv.r2_object_key
+     FROM qr_versions qv
+     JOIN qr_accounts qa ON qa.id = qv.qr_account_id
+     WHERE qv.id = ? AND qv.active = 1 AND qa.active = 1 LIMIT 1`,
+  ).bind(c.req.param("versionId")).first<{ r2_object_key: string }>();
+  if (!row) return fail("QR image not found", 404, "NOT_FOUND");
+  const object = await c.env.QR_BUCKET.get(row.r2_object_key);
+  if (!object) return fail("QR image is unavailable", 404, "NOT_FOUND");
+  return new Response(object.body, {
+    status: 200,
+    headers: {
+      "Content-Type": object.httpMetadata?.contentType ?? "image/png",
+      "Cache-Control": "private, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+});
+
+app.post("/api/public/payment-proof", async (c) => {
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
+  const contentType = c.req.header("Content-Type") ?? "";
+  if (!contentType.startsWith("multipart/form-data")) {
+    return fail("multipart/form-data is required", 415, "INVALID_CONTENT_TYPE");
+  }
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return fail("A payment proof image is required", 422, "VALIDATION_ERROR");
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    return fail("Only PNG, JPEG, and WebP proof images are allowed", 415, "INVALID_IMAGE_TYPE");
+  }
+  if (file.size > 5 * 1024 * 1024) return fail("Payment proof exceeds 5 MB", 413, "FILE_TOO_LARGE");
+  const key = `payment-proof/${String(participant.id)}/${uuid()}.${file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg"}`;
+  await c.env.QR_BUCKET.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: file.type } });
+  return ok({ objectKey: key }, 201);
 });
 
 const paymentSubmissionBodySchema = z.object({
@@ -624,10 +828,15 @@ const paymentSubmissionBodySchema = z.object({
 async function paymentSubmissionHandler(c: Context<AppEnv>) {
   const body = await readJson(c.req.raw, paymentSubmissionBodySchema);
   if (!body) return fail("Invalid payment submission", 422, "VALIDATION_ERROR");
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
   const order = await c.env.DB.prepare(
     "SELECT id, participant_id, total_paise, status FROM orders WHERE id = ? LIMIT 1",
   ).bind(body.orderId).first<{ id: string; participant_id: string; total_paise: number; status: string }>();
   if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  if (String(participant.id) !== order.participant_id) {
+    return fail("Participant does not own this order", 403, "FORBIDDEN");
+  }
   if (body.participantId && body.participantId !== order.participant_id) {
     return fail("Participant does not own this order", 403, "FORBIDDEN");
   }
@@ -725,10 +934,15 @@ app.post("/api/public/payments", paymentSubmissionHandler);
 app.post("/api/public/orders/:id/free-confirm", async (c) => {
   const body = await readJson(c.req.raw, z.object({ participantId: z.string().uuid().optional() }));
   if (!body) return fail("Invalid free confirmation payload", 422, "VALIDATION_ERROR");
+  const participant = await requireParticipant(c);
+  if (participant instanceof Response) return participant;
   const order = await c.env.DB.prepare(
     "SELECT id, participant_id, total_paise, status FROM orders WHERE id = ? LIMIT 1",
   ).bind(c.req.param("id")).first<{ id: string; participant_id: string; total_paise: number; status: string }>();
   if (!order) return fail("Order not found", 404, "NOT_FOUND");
+  if (String(participant.id) !== order.participant_id) {
+    return fail("Participant does not own this order", 403, "FORBIDDEN");
+  }
   if (body.participantId && body.participantId !== order.participant_id) {
     return fail("Participant does not own this order", 403, "FORBIDDEN");
   }
@@ -847,7 +1061,13 @@ async function participantRegistrationHandler(c: Context<AppEnv>) {
     changes: { crypteraId, email: body.email },
     request: c.req.raw,
   });
-  return ok({ id, crypteraId }, 201);
+  const accessToken = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+  await c.env.DB.prepare(
+    `INSERT INTO participant_access_tokens (token_hash, participant_id, expires_at, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(await sha256Hex(accessToken), id, now + 24 * 60 * 60 * 1000, now).run();
+  setParticipantCookie(c, accessToken);
+  return ok({ id, crypteraId, accessToken }, 201);
 }
 
 app.post("/api/public/test-registration", participantRegistrationHandler);
@@ -1004,6 +1224,8 @@ app.post("/api/admin/payments/:id/reject", async (c) => {
     "SELECT id, order_id, status, review_status FROM payment_submissions WHERE id = ? LIMIT 1",
   ).bind(id).first<{ id: string; order_id: string; status: string; review_status: string }>();
   if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  const claimError = await requireActivePaymentClaim(c, authorized, id);
+  if (claimError) return claimError;
   if (submission.status === "VERIFIED") return fail("A verified payment cannot be rejected", 409, "ALREADY_VERIFIED");
   const now = Date.now();
   await c.env.DB.batch([
@@ -1047,6 +1269,8 @@ app.post("/api/admin/payments/:id/verify", async (c) => {
      FROM payment_submissions ps WHERE ps.id = ? LIMIT 1`,
   ).bind(id).first<{ id: string; order_id: string; participant_id: string; status: string; review_status: string; amount_expected_paise: number; amount_reported_paise: number; duplicate_reference: number }>();
   if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  const claimError = await requireActivePaymentClaim(c, authorized, id);
+  if (claimError) return claimError;
   if (submission.status === "VERIFIED") return ok({ verified: true, idempotent: true });
   if (submission.status === "REJECTED" || submission.status === "DUPLICATE" || submission.duplicate_reference === 1) {
     return fail("Duplicate or rejected submissions cannot be verified", 409, "PAYMENT_NOT_VERIFIABLE");
@@ -1203,6 +1427,8 @@ app.post("/api/su/payments/:id/resolve", async (c) => {
      FROM payment_submissions ps WHERE ps.id = ? LIMIT 1`,
   ).bind(id).first<{ id: string; order_id: string; participant_id: string; status: string; amount_expected_paise: number }>();
   if (!submission) return fail("Payment submission not found", 404, "NOT_FOUND");
+  const claimError = await requireActivePaymentClaim(c, authorized, id);
+  if (claimError) return claimError;
   if (submission.status === "VERIFIED" && body.decision === "VERIFIED") {
     return ok({ verified: true, idempotent: true });
   }
@@ -1882,7 +2108,8 @@ app.get("/api/admin/events", async (c) => {
     .prepare(
       `SELECT e.id, e.name, e.slug, e.category_id, c.name AS category_name, e.description,
               e.rules, e.venue, e.event_date, e.start_time, e.end_time, e.capacity,
-              e.registration_status, e.archived, e.display_order, e.created_at, e.updated_at,
+              e.capacity_limit, e.capacity_unlimited, e.registration_status, e.archived,
+              e.display_order, e.created_at, e.updated_at,
               pv.price_paise
        FROM events e
        JOIN event_categories c ON c.id = e.category_id
@@ -1906,11 +2133,13 @@ app.post("/api/admin/events", async (c) => {
       c.env.DB.prepare(
         `INSERT INTO events
          (id, name, slug, category_id, description, rules, venue, event_date, start_time, end_time,
-          capacity, registration_status, archived, display_order, created_by, updated_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          capacity, capacity_limit, capacity_unlimited, registration_status, archived, display_order,
+          created_by, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       ).bind(id, body.name, body.slug, body.categoryId, body.description ?? null, body.rules ?? null,
         body.venue ?? null, body.eventDate ?? null, body.startTime ?? null, body.endTime ?? null,
-        body.capacity, body.registrationStatus, body.displayOrder, authorized.userId,
+        body.capacity, body.capacityLimit ?? null, body.capacityUnlimited ? 1 : 0,
+        body.registrationStatus, body.displayOrder, authorized.userId,
         authorized.userId, now, now),
       c.env.DB.prepare(
         `INSERT INTO event_price_versions
@@ -1944,6 +2173,8 @@ const eventPatchSchema = z.object({
   startTime: z.string().regex(/^\d{2}:\d{2}$/).nullable().optional(),
   endTime: z.string().regex(/^\d{2}:\d{2}$/).nullable().optional(),
   capacity: z.number().int().nonnegative().optional(),
+  capacityLimit: z.number().int().positive().nullable().optional(),
+  capacityUnlimited: z.boolean().optional(),
   pricePaise: z.number().int().nonnegative().optional(),
   registrationStatus: z.enum(["OPEN", "CLOSED"]).optional(),
   displayOrder: z.number().int().nonnegative().optional(),
@@ -1969,12 +2200,14 @@ app.patch("/api/admin/events/:id", async (c) => {
   const allowed: Record<string, string> = {
     name: "name", categoryId: "category_id", description: "description", rules: "rules",
     venue: "venue", eventDate: "event_date", startTime: "start_time", endTime: "end_time",
-    capacity: "capacity", registrationStatus: "registration_status", displayOrder: "display_order",
+    capacity: "capacity", capacityLimit: "capacity_limit", registrationStatus: "registration_status",
+    capacityUnlimited: "capacity_unlimited", displayOrder: "display_order",
   };
   for (const [key, column] of Object.entries(allowed)) {
     if ((body as Record<string, unknown>)[key] !== undefined) {
       fields.push(`${column} = ?`);
-      values.push((body as Record<string, unknown>)[key]);
+      const value = (body as Record<string, unknown>)[key];
+      values.push(typeof value === "boolean" ? (value ? 1 : 0) : value);
     }
   }
   const now = Date.now();
@@ -2182,6 +2415,51 @@ app.get("/api/admin/qr-accounts", async (c) => {
   return ok({ qrAccounts: result.results });
 });
 
+app.post("/api/admin/qr-accounts/:id/versions/upload", async (c) => {
+  const authorized = await staffMiddleware(c, "qr.manage", "ADMIN");
+  if (authorized instanceof Response) return authorized;
+  const accountId = c.req.param("id");
+  const account = await c.env.DB.prepare("SELECT id FROM qr_accounts WHERE id = ? LIMIT 1").bind(accountId).first();
+  if (!account) return fail("QR account not found", 404, "NOT_FOUND");
+  if (!(c.req.header("Content-Type") ?? "").startsWith("multipart/form-data")) {
+    return fail("multipart/form-data is required", 415, "INVALID_CONTENT_TYPE");
+  }
+  const form = await c.req.formData();
+  const file = form.get("file");
+  const reason = String(form.get("changeReason") ?? "QR replacement").trim();
+  if (!(file instanceof File)) return fail("A QR image is required", 422, "VALIDATION_ERROR");
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    return fail("Only PNG, JPEG, and WebP QR images are allowed", 415, "INVALID_IMAGE_TYPE");
+  }
+  if (file.size > 5 * 1024 * 1024) return fail("QR image exceeds 5 MB", 413, "FILE_TOO_LARGE");
+  const latest = await c.env.DB.prepare(
+    "SELECT version_number FROM qr_versions WHERE qr_account_id = ? ORDER BY version_number DESC LIMIT 1",
+  ).bind(accountId).first<{ version_number: number }>();
+  const versionNumber = (latest?.version_number ?? 0) + 1;
+  const extension = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
+  const key = `qr/${accountId}/v${versionNumber}.${extension}`;
+  await c.env.QR_BUCKET.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: file.type } });
+  const now = Date.now();
+  const previous = await c.env.DB.prepare(
+    "SELECT id FROM qr_versions WHERE qr_account_id = ? ORDER BY version_number DESC LIMIT 1",
+  ).bind(accountId).first<{ id: string }>();
+  const versionId = uuid();
+  await c.env.DB.prepare(
+    `INSERT INTO qr_versions
+     (id, qr_account_id, version_number, r2_object_key, previous_version_id, changed_by, change_reason, active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  ).bind(versionId, accountId, versionNumber, key, previous?.id ?? null, authorized.userId, reason, now, now).run();
+  await writeAudit(c.env.DB, {
+    actorId: authorized.userId,
+    action: "QR_IMAGE_REPLACED",
+    entityType: "qr_account",
+    entityId: accountId,
+    changes: { versionNumber, r2ObjectKey: key },
+    request: c.req.raw,
+  });
+  return ok({ id: versionId, versionNumber, r2ObjectKey: key }, 201);
+});
+
 app.post("/api/admin/qr-accounts/:id/versions", async (c) => {
   const authorized = await staffMiddleware(c, "qr.manage", "ADMIN");
   if (authorized instanceof Response) return authorized;
@@ -2196,6 +2474,10 @@ app.post("/api/admin/qr-accounts/:id/versions", async (c) => {
     "SELECT id FROM qr_accounts WHERE id = ? LIMIT 1",
   ).bind(body.qrAccountId).first();
   if (!account) return fail("QR account not found", 404, "NOT_FOUND");
+  if (typeof c.env.QR_BUCKET.head === "function") {
+    const object = await c.env.QR_BUCKET.head(body.r2ObjectKey);
+    if (!object) return fail("QR image object does not exist", 404, "QR_OBJECT_NOT_FOUND");
+  }
   const latest = await c.env.DB.prepare(
     `SELECT id, version_number FROM qr_versions
      WHERE qr_account_id = ? ORDER BY version_number DESC LIMIT 1`,

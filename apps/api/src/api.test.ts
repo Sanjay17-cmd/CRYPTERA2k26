@@ -101,6 +101,26 @@ class TestDatabase {
 
   private async first<T>(statement: Statement): Promise<T | null> {
     const q = statement.query;
+    if (q.includes("FROM payment_submissions") && q.includes("WHERE")) {
+      return {
+        id: "submission-1",
+        order_id: "11111111-1111-4111-8111-111111111111",
+        status: "PENDING",
+        review_status: "PENDING",
+        participant_id: "11111111-1111-4111-8111-111111111111",
+        amount_expected_paise: 100,
+        amount_reported_paise: 100,
+        duplicate_reference: 0,
+      } as T;
+    }
+    if (q.includes("FROM participant_access_tokens t")) {
+      return {
+        id: "11111111-1111-4111-8111-111111111111",
+        cryptera_id: "CRYP-000001",
+        full_name: "Test Participant",
+        normalized_email: "participant@example.com",
+      } as T;
+    }
     if (q.includes("FROM registration_control")) return structuredClone(this.control) as T;
     if (q.includes("FROM participants WHERE normalized_email")) {
       const email = String(statement.values[0] ?? "");
@@ -350,5 +370,67 @@ describe("API security and registration", () => {
     const response = await request(db, "/api/admin/participants/export?fields=fullName", {}, "admin");
     const csv = await response.text();
     expect(csv).toContain("\"'=HYPERLINK(\"\"bad\"\")\"");
+  });
+
+  it("returns the active registration form version ID", async () => {
+    const response = await request(db, "/api/public/registration-settings");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      data: { activeFormVersionId: "11111111-1111-4111-8111-111111111111" },
+    });
+  });
+
+  it("rejects cross-origin unsafe requests", async () => {
+    const response = await request(db, "/api/public/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: "{}",
+    });
+    expect(response.status).toBe(403);
+  });
+
+  it("rejects empty participant order selections", async () => {
+    const response = await request(db, "/api/public/orders", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer participant-token",
+      },
+      body: JSON.stringify({
+        participantId: "11111111-1111-4111-8111-111111111111",
+        idempotencyKey: "test-order-key",
+        items: [],
+      }),
+    });
+    expect(response.status).toBe(422);
+  });
+
+  it("returns only minimal participant identity from bearer access", async () => {
+    const response = await request(db, "/api/public/participant/me", {
+      headers: { authorization: "Bearer participant-token" },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { data: Record<string, unknown> };
+    expect(body.data).toEqual({
+      id: "11111111-1111-4111-8111-111111111111",
+      crypteraId: "CRYP-000001",
+      fullName: "Test Participant",
+      email: "participant@example.com",
+    });
+  });
+
+  it("requires query-string participant credentials to be rejected", async () => {
+    const response = await request(db, "/api/public/participant/me?accessToken=leaked");
+    expect(response.status).toBe(401);
+  });
+
+  it("requires an active claim before rejecting payment", async () => {
+    const response = await request(db, "/api/admin/payments/submission-1/reject", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ note: "Proof is invalid" }),
+    }, "admin");
+    expect(response.status).toBe(409);
   });
 });

@@ -1,4 +1,5 @@
 import {
+  index,
   integer,
   sqliteTable,
   text,
@@ -283,7 +284,7 @@ export const capacityReservations = sqliteTable("capacity_reservations", {
   ...timestamps,
 }, (table) => [
   uniqueIndex("capacity_reservations_order_event_uq").on(table.orderId, table.eventId),
-  uniqueIndex("capacity_reservations_status_expiry_idx").on(table.status, table.expiresAt),
+  index("capacity_reservations_status_expiry_idx").on(table.status, table.expiresAt),
 ]);
 
 export const registrations = sqliteTable("registrations", {

@@ -10,6 +10,7 @@
     "db:migrate:local": "wrangler d1 migrations apply cryptera-db --local",
     "db:migrate:staging": "wrangler d1 migrations apply cryptera-db --env staging",
     "db:seed": "wrangler d1 execute cryptera-db --local --file=./seeds/seed.sql",
+    "db:seed-reset": "wrangler d1 execute cryptera-db --local --file=./seeds/seed-reset.sql",
     "test": "vitest run"
   },
   "dependencies": {

@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
-import { participantCreateSchema, type RegistrationFormField } from "@cryptera/contracts";
+import { type RegistrationFormField } from "@cryptera/contracts";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { setStoredParticipant } from "@/lib/participant";
@@ -58,7 +58,7 @@ export default function RegisterPage() {
       studyYear: form.get("studyYear"),
       graduationYear: Number(form.get("graduationYear")),
       customAnswers,
-      formVersionId: "00000000-0000-4000-8000-000000000001",
+      formVersionId: "form-version-1",
       privacyConsent: form.get("privacyConsent") === "on",
     };
     const now = Date.now();
@@ -74,9 +74,8 @@ export default function RegisterPage() {
       setError("Registration has closed.");
       return;
     }
-    const parsed = participantCreateSchema.safeParse(payload);
-    if (!parsed.success) {
-      setError(parsed.error.issues[0]?.message || "Please check the form fields.");
+    if (!String(payload.fullName).trim() || !String(payload.email).trim() || !String(payload.mobileNumber).trim()) {
+      setError("Please complete the required registration fields.");
       return;
     }
     setLoading(true);
@@ -84,7 +83,7 @@ export default function RegisterPage() {
       const response = await fetch("/api/public/test-registration", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(parsed.data),
+        body: JSON.stringify(payload),
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) throw new Error(body?.error?.message || body?.message || "Registration could not be submitted.");
@@ -93,9 +92,9 @@ export default function RegisterPage() {
       setStoredParticipant({
         id: participant.id,
         crypteraId: participant.crypteraId || participant.cryptera_id || data.crypteraId,
-        fullName: participant.fullName || participant.full_name || parsed.data.fullName,
-        email: participant.normalizedEmail || participant.normalized_email || parsed.data.email,
-        mobileNumber: parsed.data.mobileNumber,
+        fullName: participant.fullName || participant.full_name || String(payload.fullName),
+        email: participant.normalizedEmail || participant.normalized_email || String(payload.email),
+        mobileNumber: String(payload.mobileNumber),
       });
       setSuccess(`Registration successful. Your Cryptera ID is ${participant.crypteraId || participant.cryptera_id || data.crypteraId || "pending"}.`);
       event.currentTarget.reset();

@@ -19,11 +19,11 @@ VALUES ('CRYP', 1);
 INSERT OR IGNORE INTO registration_form_versions
   (id, version_number, status, published_at, created_at, updated_at)
 VALUES
-  ('form-version-1', 1, 'PUBLISHED', unixepoch() * 1000,
+  ('00000000-0000-4000-8000-000000000001', 1, 'PUBLISHED', unixepoch() * 1000,
    unixepoch() * 1000, unixepoch() * 1000);
 
 UPDATE registration_control
-SET active_form_version_id = 'form-version-1',
+SET active_form_version_id = '00000000-0000-4000-8000-000000000001',
     registration_enabled = 1,
     opens_at = NULL,
     closes_at = NULL,

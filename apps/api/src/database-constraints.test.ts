@@ -32,4 +32,17 @@ describe("Phase 2 database constraints", () => {
     expect(entitlements).toContain("orders_idempotency_key_uq");
     expect(integrity).toContain("payment_reviews_verified_submission_uq");
   });
+
+  it("keeps the capacity reservation expiry index non-unique", () => {
+    const phase3 = migration("0007_phase3_capacity_index_alignment.sql");
+    expect(phase3).toContain("CREATE INDEX IF NOT EXISTS `capacity_reservations_expiry_idx`");
+    expect(phase3).not.toContain("CREATE UNIQUE INDEX");
+  });
+
+  it("provides a safe development seed reset script", () => {
+    const reset = readFileSync(new URL("../seeds/seed-reset.sql", import.meta.url), "utf8");
+    expect(reset).toContain("BEGIN TRANSACTION");
+    expect(reset).toContain("COMMIT");
+    expect(reset).not.toMatch(/DROP\s+(TABLE|DATABASE)|DELETE\s+FROM\s+sqlite_|VACUUM/i);
+  });
 });

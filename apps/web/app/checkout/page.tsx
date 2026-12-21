@@ -2,10 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { orderCreateSchema } from "@cryptera/contracts";
 import { ParticipantShell } from "@/components/participant-shell";
 import { Button } from "@/components/ui/button";
 import { getCart, getStoredParticipant, setCart, type CartItem } from "@/lib/participant";
+import { participantApi } from "@/lib/api";
 
 export default function CheckoutPage() {
   const router = useRouter();
@@ -13,6 +13,8 @@ export default function CheckoutPage() {
   const [participantId, setParticipantId] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [preview, setPreview] = useState<{ subtotalPaise: number; discountPaise: number; totalPaise: number } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   useEffect(() => {
     const participant = getStoredParticipant();
@@ -20,7 +22,22 @@ export default function CheckoutPage() {
     setLocalCart(getCart());
   }, []);
 
-  const total = useMemo(() => cart.reduce((sum, item) => sum + item.pricePaise, 0), [cart]);
+  useEffect(() => {
+    if (!participantId || cart.length === 0) {
+      setPreview(null);
+      return;
+    }
+    const items = cart.map((item) => item.itemType === "EVENT"
+      ? { itemType: "EVENT", eventId: item.eventId }
+      : { itemType: "PACKAGE", packageId: item.packageId });
+    setPreviewing(true);
+    participantApi.previewOrder({ participantId, idempotencyKey: `preview-${participantId}`, items })
+      .then(setPreview)
+      .catch((caught) => setError(caught instanceof Error ? caught.message : "The selection could not be previewed."))
+      .finally(() => setPreviewing(false));
+  }, [cart, participantId]);
+
+  const total = preview?.totalPaise ?? cart.reduce((sum, item) => sum + item.pricePaise, 0);
   function money(paise: number) { return `₹${(paise / 100).toLocaleString("en-IN")}`; }
 
   function removeItem(index: number) {
@@ -40,27 +57,23 @@ export default function CheckoutPage() {
       return;
     }
     const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `checkout-${Date.now()}`;
-    const payload = orderCreateSchema.parse({
+    const payload = {
       participantId,
       idempotencyKey,
       items: cart.map((item) => item.itemType === "EVENT"
         ? { itemType: "EVENT", eventId: item.eventId }
         : { itemType: "PACKAGE", packageId: item.packageId }),
-    });
+    };
     setLoading(true);
     try {
-      const response = await fetch("/api/public/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const body = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(body?.error?.message || body?.message || "Order could not be created.");
-      const data = body?.data ?? body;
-      const order = data.order ?? data;
+      const order = await participantApi.createOrder(payload);
       localStorage.setItem("cryptera-order", JSON.stringify(order));
       setCart([]);
-      router.push(`/payment?orderId=${encodeURIComponent(order.id)}`);
+      if (order.totalPaise === 0 || order.total_paise === 0) {
+        router.push("/registration-success");
+      } else {
+        router.push(`/payment/${encodeURIComponent(order.id)}`);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Order could not be created.");
     } finally {
@@ -81,7 +94,7 @@ export default function CheckoutPage() {
           </div>)}
         </div>}
         <div className="mt-4 flex items-center justify-between border-t border-[#edf0f2] pt-4">
-          <span className="font-semibold text-[#101a2f]">Total</span>
+          <span className="font-semibold text-[#101a3f]">Total{previewing ? " (verifying...)" : ""}</span>
           <span className="text-xl font-bold text-[#101a2f]">{money(total)}</span>
         </div>
         {error && <div className="mt-4 rounded-md border border-[#efcaca] bg-[#fffafa] px-4 py-3 text-sm text-[#b42318]">{error}</div>}

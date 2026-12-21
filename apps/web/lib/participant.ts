@@ -36,6 +36,19 @@ export function setCart(items: CartItem[]) {
   localStorage.setItem("cryptera-cart", JSON.stringify(items));
 }
 
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("cryptera-access-token");
+}
+
+export function setAccessToken(token: string) {
+  localStorage.setItem("cryptera-access-token", token);
+}
+
+export function clearAccessToken() {
+  localStorage.removeItem("cryptera-access-token");
+}
+
 export async function readApi<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
   if (!response.ok) {
