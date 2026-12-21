@@ -168,6 +168,8 @@ export const events = sqliteTable("events", {
   startTime: text("start_time"),
   endTime: text("end_time"),
   capacity: integer("capacity").notNull(),
+  capacityLimit: integer("capacity_limit"),
+  capacityUnlimited: integer("capacity_unlimited", { mode: "boolean" }).notNull().default(false),
   registrationStatus: text("registration_status").notNull().default("CLOSED"),
   archived: integer("archived", { mode: "boolean" }).notNull().default(false),
   displayOrder: integer("display_order").notNull().default(0),
@@ -224,10 +226,14 @@ export const packageVersionItems = sqliteTable("package_version_items", {
 export const orders = sqliteTable("orders", {
   id: text("id").primaryKey(),
   participantId: text("participant_id").notNull().references(() => participants.id),
+  orderNumber: text("order_number").unique(),
+  idempotencyKey: text("idempotency_key").unique(),
   status: text("status").notNull().default("DRAFT"),
   subtotalPaise: integer("subtotal_paise").notNull(),
+  discountPaise: integer("discount_paise").notNull().default(0),
   totalPaise: integer("total_paise").notNull(),
   currency: text("currency").notNull().default("INR"),
+  priceSnapshotJson: text("price_snapshot_json"),
   transactionReferenceNormalized: text("transaction_reference_normalized"),
   ...timestamps,
 });
@@ -242,8 +248,43 @@ export const orderItems = sqliteTable("order_items", {
   eventPriceVersionId: text("event_price_version_id").references(() => eventPriceVersions.id),
   quantity: integer("quantity").notNull().default(1),
   unitPricePaise: integer("unit_price_paise").notNull(),
+  lineTotalPaise: integer("line_total_paise"),
+  snapshotJson: text("snapshot_json"),
   ...timestamps,
 });
+
+export const orderItemEntitlements = sqliteTable("order_item_entitlements", {
+  id: text("id").primaryKey(),
+  orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+  orderItemId: text("order_item_id").notNull().references(() => orderItems.id, { onDelete: "cascade" }),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  eventId: text("event_id").notNull().references(() => events.id),
+  status: text("status").notNull().default("PENDING"),
+  confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
+  revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+  snapshotJson: text("snapshot_json").notNull().default("{}"),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex("order_item_entitlements_item_event_uq").on(table.orderItemId, table.eventId),
+]);
+
+export const capacityReservations = sqliteTable("capacity_reservations", {
+  id: text("id").primaryKey(),
+  eventId: text("event_id").notNull().references(() => events.id),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+  seats: integer("seats").notNull().default(1),
+  status: text("status").notNull().default("RESERVED"),
+  reservedAt: integer("reserved_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  releasedAt: integer("released_at", { mode: "timestamp_ms" }),
+  releaseReason: text("release_reason"),
+  paymentSubmissionId: text("payment_submission_id"),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex("capacity_reservations_order_event_uq").on(table.orderId, table.eventId),
+  uniqueIndex("capacity_reservations_status_expiry_idx").on(table.status, table.expiresAt),
+]);
 
 export const registrations = sqliteTable("registrations", {
   id: text("id").primaryKey(),
@@ -251,6 +292,8 @@ export const registrations = sqliteTable("registrations", {
   orderId: text("order_id").references(() => orders.id),
   eventId: text("event_id").notNull().references(() => events.id),
   status: text("status").notNull().default("PENDING"),
+  entitlementId: text("entitlement_id").references(() => orderItemEntitlements.id),
+  confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
   registrationSnapshotJson: text("registration_snapshot_json"),
   ...timestamps,
 }, (table) => [
@@ -260,9 +303,17 @@ export const registrations = sqliteTable("registrations", {
 export const paymentSubmissions = sqliteTable("payment_submissions", {
   id: text("id").primaryKey(),
   orderId: text("order_id").notNull().references(() => orders.id),
+  participantId: text("participant_id").references(() => participants.id),
   transactionReferenceRaw: text("transaction_reference_raw"),
   transactionReferenceNormalized: text("transaction_reference_normalized"),
+  amountExpectedPaise: integer("amount_expected_paise"),
+  amountReportedPaise: integer("amount_reported_paise"),
+  paymentDateTime: integer("payment_date_time", { mode: "timestamp_ms" }),
   proofObjectKey: text("proof_object_key"),
+  qrAccountId: text("qr_account_id").references(() => qrAccounts.id),
+  qrVersionId: text("qr_version_id").references(() => qrVersions.id),
+  duplicateReference: integer("duplicate_reference", { mode: "boolean" }).notNull().default(false),
+  reviewStatus: text("review_status").notNull().default("PENDING"),
   submittedBy: text("submitted_by").references(() => user.id),
   submittedAt: integer("submitted_at", { mode: "timestamp_ms" }),
   status: text("status").notNull().default("NOT_SUBMITTED"),
@@ -275,9 +326,26 @@ export const paymentReviews = sqliteTable("payment_reviews", {
   reviewerId: text("reviewer_id").notNull().references(() => user.id),
   decision: text("decision").notNull(),
   note: text("note"),
+  amountReceivedPaise: integer("amount_received_paise"),
+  verificationResult: text("verification_result").notNull().default("PENDING"),
+  verificationPasswordVerified: integer("verification_password_verified", { mode: "boolean" }).notNull().default(false),
+  exceptionReason: text("exception_reason"),
   reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }).notNull(),
   ...timestamps,
 });
+
+export const paymentReviewClaims = sqliteTable("payment_review_claims", {
+  id: text("id").primaryKey(),
+  paymentSubmissionId: text("payment_submission_id").notNull().references(() => paymentSubmissions.id),
+  claimedBy: text("claimed_by").notNull().references(() => user.id),
+  claimedAt: integer("claimed_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status").notNull().default("ACTIVE"),
+  releasedAt: integer("released_at", { mode: "timestamp_ms" }),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex("payment_review_claims_submission_uq").on(table.paymentSubmissionId),
+]);
 
 export const qrAccounts = sqliteTable("qr_accounts", {
   id: text("id").primaryKey(),
@@ -355,5 +423,53 @@ export const exportLogs = sqliteTable("export_logs", {
   filtersJson: text("filters_json"),
   rowCount: integer("row_count"),
   objectKey: text("object_key"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const emailResponseStates = sqliteTable("email_response_states", {
+  id: text("id").primaryKey(),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  status: text("status").notNull().default("NOT_SENT"),
+  sentAt: integer("sent_at", { mode: "timestamp_ms" }),
+  sentBy: text("sent_by").references(() => user.id),
+  lastExportAt: integer("last_export_at", { mode: "timestamp_ms" }),
+  lastExportBy: text("last_export_by").references(() => user.id),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex("email_response_states_participant_uq").on(table.participantId),
+]);
+
+export const responseBatches = sqliteTable("response_batches", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  selectionJson: text("selection_json").notNull().default("[]"),
+  participantCount: integer("participant_count").notNull().default(0),
+  createdBy: text("created_by").notNull().references(() => user.id),
+  exportedAt: integer("exported_at", { mode: "timestamp_ms" }),
+  sentAt: integer("sent_at", { mode: "timestamp_ms" }),
+  ...timestamps,
+});
+
+export const responseBatchItems = sqliteTable("response_batch_items", {
+  id: text("id").primaryKey(),
+  batchId: text("batch_id").notNull().references(() => responseBatches.id, { onDelete: "cascade" }),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  exportedAt: integer("exported_at", { mode: "timestamp_ms" }),
+  markedSentAt: integer("marked_sent_at", { mode: "timestamp_ms" }),
+  markedSentBy: text("marked_sent_by").references(() => user.id),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex("response_batch_items_uq").on(table.batchId, table.participantId),
+]);
+
+export const emailResponseLogs = sqliteTable("email_response_logs", {
+  id: text("id").primaryKey(),
+  participantId: text("participant_id").notNull().references(() => participants.id),
+  batchId: text("batch_id").references(() => responseBatches.id),
+  action: text("action").notNull(),
+  previousStatus: text("previous_status"),
+  nextStatus: text("next_status").notNull(),
+  actorId: text("actor_id").references(() => user.id),
+  note: text("note"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
