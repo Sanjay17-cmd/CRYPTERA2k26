@@ -11,3 +11,5 @@ dist/
 .DS_Store
 coverage/
 *.tsbuildinfo
+backups/
+apps/api/.local-credentials.txt

@@ -14,6 +14,7 @@
     "db:migrate:local": "npm run db:migrate:local --workspace=@cryptera/api",
     "db:migrate:staging": "npm run db:migrate:staging --workspace=@cryptera/api",
     "db:seed": "npm run db:seed --workspace=@cryptera/api",
+    "db:bootstrap:local": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/api/scripts/bootstrap-local-staff.ps1",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"
   },

@@ -79,6 +79,12 @@ app.all("/api/auth/*", async (c) => {
   return auth.handler(c.req.raw);
 });
 
+app.get("/", (c) => ok({
+  service: "Cryptera 2K26 API",
+  status: "running",
+  health: "/api/health",
+}));
+
 async function requireStaff(
   c: Context<AppEnv>,
   permission?: string,
@@ -985,8 +991,27 @@ app.post("/api/public/orders/:id/free-confirm", async (c) => {
 });
 
 async function participantRegistrationHandler(c: Context<AppEnv>) {
-  const body = await readJson(c.req.raw, participantCreateSchema);
-  if (!body) return fail("Invalid registration payload", 422, "VALIDATION_ERROR");
+  let payload: unknown;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return fail("Request body must be valid JSON", 422, "VALIDATION_ERROR");
+  }
+  const parsed = participantCreateSchema.safeParse(payload);
+  if (!parsed.success) {
+    return Response.json({
+      ok: false,
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Please correct the highlighted registration details.",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path.join("."),
+          message: issue.message,
+        })),
+      },
+    }, { status: 422 });
+  }
+  const body = parsed.data;
 
   const control = await c.env.DB
     .prepare(

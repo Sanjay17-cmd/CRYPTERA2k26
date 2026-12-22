@@ -259,6 +259,18 @@ describe("API security and registration", () => {
     const response = await request(db, "/api/auth/sign-in/email", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "admin@example.com", password: "ValidPassword123" }) });
     expect(response.status).toBe(200);
   });
+  it("explains the API root and points to its health route", async () => {
+    const response = await request(db, "/");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      data: {
+        service: "Cryptera 2K26 API",
+        status: "running",
+        health: "/api/health",
+      },
+    });
+  });
   it("allows superuser login", async () => {
     const response = await request(db, "/api/auth/sign-in/email", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "super@example.com", password: "ValidPassword123" }) });
     expect(response.status).toBe(200);
@@ -318,6 +330,21 @@ describe("API security and registration", () => {
     db.control.closes_at = Date.now() - 60_000;
     const response = await request(db, "/api/public/test-registration", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(registrationPayload()) });
     expect(response.status).toBe(403);
+  });
+  it("explains invalid registration fields without echoing submitted data", async () => {
+    const response = await request(db, "/api/public/test-registration", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...registrationPayload(), mobileNumber: "123" }),
+    });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: "VALIDATION_ERROR",
+        details: [{ field: "mobileNumber" }],
+      },
+    });
   });
   it("uses a newly updated closing date immediately", async () => {
     db.control.closes_at = Date.now() - 1;

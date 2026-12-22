@@ -8,6 +8,7 @@ import { setStoredParticipant } from "@/lib/participant";
 
 export default function RegisterPage() {
   const [fields, setFields] = useState<RegistrationFormField[]>([]);
+  const [formVersionId, setFormVersionId] = useState("");
   const [settings, setSettings] = useState<{ registrationEnabled?: boolean; opensAt: string | null; closesAt: string | null; emergencyClosed: boolean; closedMessage?: string | null }>({
     opensAt: null,
     closesAt: null,
@@ -16,14 +17,25 @@ export default function RegisterPage() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(false);
+  const [formLoading, setFormLoading] = useState(true);
 
   useEffect(() => {
     Promise.all([
-      fetch("/api/public/registration-settings").then((r) => r.ok ? r.json() : null).catch(() => null),
-      fetch("/api/public/registration-form").then((r) => r.ok ? r.json() : null).catch(() => null),
-    ]).then(([settingsBody, formBody]) => {
+      fetch("/api/public/registration-settings"),
+      fetch("/api/public/registration-form"),
+    ]).then(async ([settingsResponse, formResponse]) => {
+      if (!settingsResponse.ok || !formResponse.ok) {
+        throw new Error("Could not load registration settings. Please refresh the page.");
+      }
+      const [settingsBody, formBody] = await Promise.all([
+        settingsResponse.json(),
+        formResponse.json(),
+      ]);
       const settingsData = settingsBody?.data ?? settingsBody;
       const formData = formBody?.data ?? formBody;
+      if (!formData?.formVersionId) {
+        throw new Error("Registration form is not available. Please contact the event team.");
+      }
       if (settingsData) setSettings({
         registrationEnabled: settingsData.registrationEnabled,
         opensAt: settingsData.opensAt ?? null,
@@ -32,13 +44,20 @@ export default function RegisterPage() {
         closedMessage: settingsData.closedMessage,
       });
       if (formData?.fields) setFields(formData.fields.filter((field: RegistrationFormField) => field.active));
-    });
+      if (formData?.formVersionId) setFormVersionId(String(formData.formVersionId));
+    }).catch((caught: unknown) => {
+      setError(caught instanceof Error ? caught.message : "Could not load registration form.");
+    }).finally(() => setFormLoading(false));
   }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
     setSuccess("");
+    if (!formVersionId) {
+      setError("Registration form is still loading. Please wait and try again.");
+      return;
+    }
     const form = new FormData(event.currentTarget);
     const customAnswers: Record<string, unknown> = {};
     fields.forEach((field) => {
@@ -58,7 +77,7 @@ export default function RegisterPage() {
       studyYear: form.get("studyYear"),
       graduationYear: Number(form.get("graduationYear")),
       customAnswers,
-      formVersionId: "form-version-1",
+      formVersionId,
       privacyConsent: form.get("privacyConsent") === "on",
     };
     const now = Date.now();
@@ -86,7 +105,13 @@ export default function RegisterPage() {
         body: JSON.stringify(payload),
       });
       const body = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(body?.error?.message || body?.message || "Registration could not be submitted.");
+      if (!response.ok) {
+        const details = body?.error?.details as Array<{ field?: string; message?: string }> | undefined;
+        const detailText = details?.map((detail) => `${detail.field || "Form"}: ${detail.message || "Invalid value"}`).join("; ");
+        throw new Error(detailText
+          ? `${body?.error?.message || "Please correct the form."} ${detailText}`
+          : body?.error?.message || body?.message || "Registration could not be submitted.");
+      }
       const data = body?.data ?? body;
       const participant = data?.participant ?? data;
       setStoredParticipant({
@@ -116,6 +141,7 @@ export default function RegisterPage() {
         <div className="rounded-xl border border-[#e6e1d4] bg-white p-5 shadow-sm sm:p-7">
           {error && <div className="mb-5 rounded-md border border-[#efcaca] bg-[#fffafa] px-4 py-3 text-sm text-[#b42318]">{error}</div>}
           {success && <div className="mb-5 rounded-md border border-[#bde3c7] bg-[#eff8f1] px-4 py-3 text-sm font-semibold text-[#27743d]">{success}</div>}
+          {formLoading && <p className="mb-4 text-sm text-[#667085]">Loading registration form…</p>}
           <form onSubmit={submit} className="space-y-5">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="sm:col-span-2"><label className="mb-1.5 block text-xs font-semibold text-[#667085]">Full name *</label><Input name="fullName" required /></div>
@@ -145,7 +171,7 @@ export default function RegisterPage() {
               <input name="privacyConsent" type="checkbox" required className="mt-0.5 h-4 w-4 accent-[#101a2f]" />
               <span>I consent to using these details for Cryptera 2K26 registration.</span>
             </label>
-            <Button type="submit" className="h-11 w-full" disabled={loading}>{loading ? "Submitting..." : "Complete registration"}</Button>
+            <Button type="submit" className="h-11 w-full" disabled={loading || formLoading || !formVersionId}>{loading ? "Submitting..." : "Complete registration"}</Button>
           </form>
         </div>
       </div>

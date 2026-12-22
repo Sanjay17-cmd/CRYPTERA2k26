@@ -4,11 +4,11 @@ This list reflects source inspection, not a complete runtime or manual test. Re-
 
 ## Participant workflow and UI
 
-- **Registration form-version mismatch:** The registration page hard-codes `form-version-1`; the shared payload schema requires a UUID, and the API also checks the active form version. The registration page can fail before creating a participant.
+- **Fixed in the current worktree:** migration `0008_normalize_registration_form_version_uuid.sql` normalizes legacy `form-version-1` data to UUID `00000000-0000-4000-8000-000000000001`, and the participant page now uses the active form UUID returned by `/api/public/registration-form`. Re-verify this with a fresh local D1 and actual browser registration.
 - **Registration email verification:** Email verification endpoints exist, but the participant registration page does not include them in its signup flow. There is also no production email delivery provider.
 - **Payment QR rendering:** The checkout destination `/payment/<orderId>` has a dynamic page that fetches the order and active QR, but displays the R2 object key instead of rendering the QR image. A separate legacy `/payment` page also requests `/api/public/orders` without an ID; the normal checkout link uses the dynamic route.
 - **Participant history UI:** An API returns authenticated participant orders/registrations/payments, but the current “My registration” page primarily displays stored profile data and does not present that history.
-- **Staff dashboard UI:** Existing audit inspection found static/mock content and incomplete authentication/control wiring in parts of the Admin/Superuser UI. Verify each dashboard against live APIs before operational use.
+- **Staff dashboard UI:** Admin/Superuser login now authenticates and checks role access. Parts of the dashboards still contain static/mock content; verify each dashboard against live APIs before operational use.
 - **Capacity/package availability presentation:** Public data/UI may not expose all package associations and remaining capacity needed for accurate availability messaging; verify returned fields and user-facing behavior.
 
 ## Delivery and infrastructure
